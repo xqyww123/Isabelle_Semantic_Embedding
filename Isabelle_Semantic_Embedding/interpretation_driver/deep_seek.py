@@ -2,8 +2,8 @@
 
 DeepSeek ships no agent CLI of its own; its documented route to agentic
 tooling is an Anthropic-compatible endpoint that the unmodified Claude Code
-CLI can be pointed at.  So this driver IS `ClaudeCodeDriver` -- same tools,
-skills, hooks and message classification -- with the CLI's traffic sent to
+CLI can be pointed at.  So this driver IS `ClaudeCodeDriver` -- same session
+setup, tools, hooks and message classification -- with the CLI's traffic sent to
 DeepSeek and everything that is true only of Anthropic's own API overridden.
 
 Measured against the live endpoint (2026-08-27):

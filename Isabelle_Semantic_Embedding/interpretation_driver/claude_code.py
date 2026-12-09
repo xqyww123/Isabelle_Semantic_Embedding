@@ -1,7 +1,7 @@
 """The Claude Code interpretation driver (the original, and still the default).
 
-Everything Claude-Code-specific lives here: the tool permissions (derived
-from the tools a driver serves) and their PreToolUse hook, the PreCompact hook that resets the desugar tool's dedup set,
+Everything Claude-Code-specific lives here: the session's tools and permissions
+(derived from the tools a driver serves), the PreCompact hook that resets the desugar tool's dedup set,
 the message-stream classifier that turns an SDK message into one of
 ``semantic_interpretation``'s failure classes, and the usage accounting.
 """
@@ -9,7 +9,7 @@ the message-stream classifier that turns an SDK message into one of
 from __future__ import annotations
 
 import logging
-from typing import Any, cast
+from typing import Any
 
 from claude_agent_sdk import (
     ClaudeAgentOptions,
@@ -28,9 +28,9 @@ from claude_agent_sdk.types import (
     HookContext,
     HookInput,
     HookJSONOutput,
-    PreToolUseHookInput,
     ResultMessage,
     SystemMessage,
+    ToolUseBlock,
 )
 
 from ..semantic_interpretation import (
@@ -41,10 +41,10 @@ from ..semantic_interpretation import (
     TransientAgentError,
 )
 from . import (
-    AGENT_DIR,
     SERVER_NAME,
     InterpretationDriver,
     accumulate_usage,
+    agent_cwd,
     register_interpretation_driver,
 )
 
@@ -67,50 +67,35 @@ _OPTIONAL_COUNTERS = {"thinkingTokens": 0}
 _USAGE_COUNTERS = (*_TOKEN_COUNTERS, "costUSD", "webSearchRequests", *_OPTIONAL_COUNTERS)
 
 
-# --- Permission control ---
+# --- Tools ---
 
-#: The CLI's own tools an agent with `cli_tools` may use.  The interpretation
-#: tools are NOT listed: the allowed set is derived in `_options` from the
-#: tools the driver actually serves (`mcp__<SERVER_NAME>__<name>`), so a
-#: judge session -- one `verdict` tool, no built-ins but the tool search
-#: (`_TOOL_SEARCH`) -- cannot inherit the interpretation agent's reach.
-_CLI_BUILTINS = {
+#: The CLI's own tools an agent with `cli_tools` has; a judge has none.  They
+#: are the only built-ins the CLI defines for the session (`tools`), and the
+#: interpretation tools are added to the allowed set in `_options` from the
+#: tools the driver serves, so a judge cannot inherit the interpretation
+#: agent's reach.  No Skill: the agent's Isabelle guides are in its system
+#: prompt.
+_CLI_BUILTINS = frozenset({
     "Read",
     "Grep",
     "Glob",
-    "LS",
     "Bash",
-    "Skill",
     "Agent",
     "TaskCreate",
     "TaskGet",
     "TaskList",
     "TaskUpdate",
-    "TaskOutput",
     "TaskStop",
     "WebFetch",
     "WebSearch",
     "ExitPlanMode",
-    "MCPSearch",
-}
+})
 
-#: The CLI's tool search, allowed in every session: the CLI defers MCP tools,
-#: giving the model their names only, and the model fetches a tool's schema
-#: through `ToolSearch` before calling it -- a judge denied it cannot call
-#: `verdict`.  It grants nothing: every tool it fetches is still gated by the
-#: PreToolUse hook.
-_TOOL_SEARCH = {"ToolSearch"}
-
-
-def _deny(reason: str) -> HookJSONOutput:
-    return {
-        "continue_": False,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        },
-    }
+#: Read from CLI 2.1.310 (2.1.173 honours both too); re-check when the SDK/CLI
+#: is upgraded.  No claude.ai connectors, so no connector instructions; MCP
+#: tools defined up front: the switch turns the CLI's deferral of MCP tools off
+#: at its source, including the deferral path that needs no ToolSearch.
+_CLI_SWITCHES = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "ENABLE_TOOL_SEARCH": "false"}
 
 
 # --- Message helpers (pure: no driver state) ---
@@ -131,11 +116,13 @@ def _model_error_text(message: Any) -> str:
 
 
 def _log_message(message: Any) -> None:
-    """Log model output and thinking from a response message."""
+    """Log model output, tool calls and thinking from a response message."""
     content = getattr(message, "content", None)
     if not isinstance(content, list):
         return
     for block in content:
+        if isinstance(block, ToolUseBlock):
+            _log.info("tool call: %s %s", block.name, block.input)
         text = getattr(block, "text", None)
         if isinstance(text, str) and text:
             _log.info("[model] %s", text)
@@ -171,8 +158,9 @@ class ClaudeCodeDriver(InterpretationDriver):
     classifies a 429 into the `rate_limit` enum vendor-agnostically), and the
     400 -> PoisonedSessionError reading."""
 
-    # Empty = pass no model to the CLI, so the run uses whatever default model
-    # the user's own Claude Code configuration selects.  The model that actually
+    # Empty = pass no model to the CLI, so the run uses the CLI's own default
+    # model; the user's settings files, and a model chosen there, are not read
+    # (setting_sources=[]; measured, CLI 2.1.310).  The model that actually
     # served the run is backfilled into task.model from the response stream
     # (see _handle_message), so provenance still records a real model name.
     DEFAULT_MODEL = ""
@@ -448,24 +436,7 @@ class ClaudeCodeDriver(InterpretationDriver):
 
     def _options(self) -> ClaudeAgentOptions:
         mcp = create_sdk_mcp_server(SERVER_NAME, tools=self.tools)
-        # ONE allowed set feeds both `allowed_tools` (which only suppresses
-        # prompts) and the PreToolUse hook (the enforcement), so the two
-        # cannot disagree.
-        allowed = {f"mcp__{SERVER_NAME}__{t.name}" for t in self.tools} | _TOOL_SEARCH
-        if self.cli_tools:
-            allowed |= _CLI_BUILTINS
-
-        async def _permission_control(
-            hook_input: HookInput, tool_use_id: str | None, context: HookContext
-        ) -> HookJSONOutput:
-            pre = cast(PreToolUseHookInput, hook_input)
-            tool_name = pre["tool_name"]
-            tool_input = pre.get("tool_input") or {}
-            if tool_name not in allowed:
-                _log.warning("tool denied: %s %s", tool_name, tool_input)
-                return _deny(f"Tool {tool_name!r} is not allowed.")
-            _log.info("tool allowed: %s %s", tool_name, tool_input)
-            return {}
+        builtins = _CLI_BUILTINS if self.cli_tools else frozenset()
 
         async def _on_compact(
             hook_input: HookInput,
@@ -478,10 +449,14 @@ class ClaudeCodeDriver(InterpretationDriver):
         return ClaudeAgentOptions(
             model=self.model or None,
             system_prompt=self.system_prompt,
-            cwd=str(AGENT_DIR),
-            setting_sources=["project"],
-            permission_mode="default",
-            allowed_tools=sorted(allowed),
+            cwd=str(agent_cwd()),
+            # Nothing from disk: no CLAUDE.md, settings or skills.
+            setting_sources=[],
+            # The CLI defines exactly these built-ins, and refuses without
+            # asking any tool `allowed_tools` does not name: the one gate.
+            tools=sorted(builtins),
+            allowed_tools=sorted(builtins | {f"mcp__{SERVER_NAME}__{t.name}" for t in self.tools}),
+            permission_mode="dontAsk",
             mcp_servers={SERVER_NAME: mcp},
             thinking=ThinkingConfigAdaptive(type="adaptive"),
             effort="high",
@@ -492,11 +467,8 @@ class ClaudeCodeDriver(InterpretationDriver):
             # spilled to disk (forcing the agent to re-read it via Bash/jq).
             # Raise the cap so the batch is returned inline.  Merged onto the
             # inherited environment by the SDK, so other env vars are kept.
-            env={"MAX_MCP_OUTPUT_TOKENS": "100000"},
+            env={"MAX_MCP_OUTPUT_TOKENS": "100000", **_CLI_SWITCHES},
             hooks={
-                "PreToolUse": [
-                    HookMatcher(matcher="*", hooks=[_permission_control]),
-                ],
                 "PreCompact": [
                     HookMatcher(matcher="*", hooks=[_on_compact]),
                 ],

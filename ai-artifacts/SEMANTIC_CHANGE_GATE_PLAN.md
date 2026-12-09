@@ -107,7 +107,7 @@ cone; the interpretation lock (§8) serialises runs per database.
 |---|---|
 | D1 | Gate at every hop; closure rule eff\* (verified) |
 | D2 | **UNCHANGED requires an explicit "same" verdict from the judge, with prefilter similarity ≥ 0.90 when the similarity can be computed; every other outcome is CHANGED.**  If the embedding service is not configured or does not respond, the prefilter is skipped and the judge decides alone.  A few needless propagations are acceptable; a missed change is the outcome to avoid |
-| D3 | The judge uses the interpretation driver's own driver and model at the driver's own reasoning effort (ClaudeCode/DeepSeek `effort="high"`, claude_code.py:456; Codex: its default), with exactly one tool, `verdict`.  Measured cost of one fresh session judging one pair (2026-09-08, three runs each): Claude Code 8–10 s, ≈ $0.13 API-equivalent (55k cached tokens are the CLI's fixed context); Codex gpt-5.6-sol 13–20 s, ≈ $0.06 |
+| D3 | The judge uses the interpretation driver's own driver and model at the driver's own reasoning effort (ClaudeCode/DeepSeek `effort="high"`; Codex `CodexDriver.EFFORT = "high"`, pinned since Codex runs in a home of its own, AGENT_SESSION_ENVIRONMENT_PLAN.md §3.6), with exactly one tool, `verdict`.  Measured cost of one fresh session judging one pair (2026-09-08, three runs each): Claude Code 8–10 s, ≈ $0.13 API-equivalent (55k cached tokens are the CLI's fixed context); Codex gpt-5.6-sol 13–20 s, ≈ $0.06 |
 | D4 | The baseline interpretation is stored as text in the Record |
 | D5 | The prefilter embedding model follows `Semantic_Embedding.embedding_model` |
 | D6 | **No on/off option**: gate and eff\* are always on (they must switch together) |
@@ -501,14 +501,14 @@ re-typed to the base: `make_interpretation_driver`, `accumulate_usage`,
 **Judge session.**  `make_interpretation_driver(driver_name, model=model,
 system_prompt=_JUDGE_SYSTEM_PROMPT, tools=[mk_verdict_tool(judge_task)],
 task=judge_task, on_context_reset=noop, cli_tools=False)`.  Permissions are
-derived, never listed: `SERVER_NAME` moves from mcp_server.py to beside
-`AGENT_DIR` in `interpretation_driver/__init__.py`, read by mcp_server.py,
+derived, never listed: `SERVER_NAME` moves from mcp_server.py to
+`interpretation_driver/__init__.py`, read by mcp_server.py,
 claude_code.py and codex.py (codex.py:53 imports it from mcp_server today);
 `_TOOL_WHITELIST` shrinks to the CLI built-ins and is renamed `_CLI_BUILTINS`;
-the derived set feeds BOTH `allowed_tools` and the PreToolUse hook (§15.6);
-`_permission_control` becomes a closure inside `_options()`; `allowed_tools` =
+in `_options()`, `tools` = the role's built-ins (`_CLI_BUILTINS` iff
+`cli_tools`, else none), `permission_mode="dontAsk"` and `allowed_tools` =
 `mcp__<SERVER_NAME>__<t.name>` for `t in self.tools` plus the built-ins iff
-`cli_tools`.  The `mcp__isabelle_semantics__*` literals in prompts are prompt
+`cli_tools` (§15.6; AGENT_SESSION_ENVIRONMENT_PLAN.md §3.3).  The `mcp__isabelle_semantics__*` literals in prompts are prompt
 text.  Codex derives from `self.tools` already; its read-only sandbox still
 lets the judge read files (recorded deviation).  DeepSeek inherits.
 
@@ -1425,12 +1425,12 @@ through `verdict`, then stop.  Not user-visible, not subject to approval.
 Judge driver: `make_interpretation_driver(driver_name, model=model,
 system_prompt=_JUDGE_SYSTEM_PROMPT, tools=[mk_verdict_tool(judge)],
 task=judge, on_context_reset=noop, cli_tools=False)`; the permission
-derivation of §5.5: in the Claude driver `_options()` computes the allowed
-set ONCE into a local — `mcp__<SERVER_NAME>__<t.name>` for `t in self.tools`,
-plus `_CLI_BUILTINS` iff `cli_tools` — and BOTH `allowed_tools=sorted(allowed)`
-and the `_permission_control` closure (the PreToolUse hook, the hard
-enforcement: `allowed_tools` only suppresses prompts) read that one local, so
-the option and the hook cannot disagree.  `_TOOL_WHITELIST` is renamed
+derivation of §5.5: in the Claude driver `_options()` takes the role's
+built-ins once — `_CLI_BUILTINS` iff `cli_tools`, else none — and builds
+`tools` (the only built-ins the CLI defines) and `allowed_tools` (those plus
+`mcp__<SERVER_NAME>__<t.name>` for `t in self.tools`) from them, with
+`permission_mode="dontAsk"`: the CLI refuses without asking any tool
+`allowed_tools` does not name, the one gate.  `_TOOL_WHITELIST` is renamed
 `_CLI_BUILTINS` so a stale reference to the old name cannot compile as "the
 whole allowed set".  `interpret_file` builds `make_judge_driver` next to
 `make_driver` and hands it to the task.  Judge sessions are limited to 40
@@ -1676,10 +1676,11 @@ is the shared accumulator.
   fake judge driver (scripted verdicts) and a fake embedding store (scripted
   similarities), over an isolated store; the `ExceptionGroup` unwrapping
   (the text after `USER_ERROR_MARKER` contains no `"    | "` gutter); the
-  prefilter timeout; the Claude driver's hook closure allows
-  `mcp__isabelle_semantics__verdict` and denies a built-in for a
-  `cli_tools=False` driver, and allows `mcp__isabelle_semantics__answer` for
-  the interpretation driver; the dry-path statement refresh (a theory whose
+  prefilter timeout; the Claude driver's options per role: a
+  `cli_tools=False` driver has no built-in in `tools` and only
+  `mcp__isabelle_semantics__verdict` in `allowed_tools`, the interpretation
+  driver `_CLI_BUILTINS` and `mcp__isabelle_semantics__answer`, both
+  `permission_mode="dontAsk"`; the dry-path statement refresh (a theory whose
   only difference is `prop_str` quotes 0 and still ends with `expr`
   refreshed and the vector invalidated).
 Each edit lands in the same commit as the step that breaks the old

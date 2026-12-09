@@ -28,15 +28,29 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import platformdirs
+
 if TYPE_CHECKING:
     from claude_agent_sdk import SdkMcpTool
 
     from ..semantic_interpretation import AgentTask
 
-# Working directory handed to every agent backend.  It carries the per-backend
-# skill directories (`.claude/skills/`, and `.codex/skills/` alongside it) that
-# the interpretation prompt asks the agent to load.
-AGENT_DIR = Path(__file__).resolve().parent.parent / "Agent_Interpretation_Dir"
+
+def agent_home() -> Path:
+    """The user's directory for what the agent CLIs need besides the user's own
+    configuration: `cwd/` and Codex's home.  Not in the semantic DB directory,
+    which the snapshot upload publishes whole."""
+    return Path(platformdirs.user_state_dir("Isabelle_Semantic_Embedding", "Qiyuan")) / "agent_home"
+
+
+def agent_cwd() -> Path:
+    """The working directory of every agent session: an empty directory outside any
+    repository, made anew if it was removed.  The CLIs read instructions (CLAUDE.md,
+    AGENTS.md), settings and skills from their working directory and its parents."""
+    d = agent_home() / "cwd"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
 
 #: The MCP server name, and hence the flat tool names the model sees
 #: (`mcp__isabelle_semantics__answer`).  One string for every backend: the
@@ -178,6 +192,9 @@ class InterpretationDriver(ABC):
         # Whether the agent may use the backend's own built-in tools (reading
         # files, shell, web) besides `tools`: the interpretation agent may,
         # the judge -- one pair of texts, one `verdict` tool -- may not.
+        # Without it, Claude Code and DeepSeek define no built-in (`tools`);
+        # Codex keeps its built-ins in every role, limited to reading by its
+        # read-only sandbox (a recorded deviation, SEMANTIC_CHANGE_GATE_PLAN §5.5).
         self.cli_tools = cli_tools
         # Called just BEFORE the backend compacts the conversation.  It is the
         # fifth channel because what it resets -- the desugar tool's

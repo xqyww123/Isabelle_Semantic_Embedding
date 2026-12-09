@@ -19,6 +19,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -171,11 +172,14 @@ _JUDGE_SESSIONS = asyncio.Semaphore(40)
 # never folded into a context-compaction summary, so the agent keeps the full
 # translation spec even after the original batch prompts have been compacted
 # away.  Only the per-batch work (which theory/file, which entries) stays in
-# the user messages built by `build_prompt`.
-_SYSTEM_PROMPT = """\
+# the user messages built by `build_prompt`.  Laid out as the task, the
+# interpretation guides as reference text, then the instructions: long reference
+# text goes above the instructions, XML-wrapped.
+_TASK = """\
 You informalize entities from Isabelle theory files: you translate each formal \
-statement you are given into a thorough, self-contained plain-English description.
+statement you are given into a thorough, self-contained plain-English description."""
 
+_INSTRUCTIONS = """\
 For each entry, aim for 2–5 sentences. \
 State only what the entity defines or asserts. \
 Do NOT explain how it is derived or why it is useful. \
@@ -219,6 +223,26 @@ When you encounter an entity whose meaning is unclear, use `mcp__isabelle_semant
 However, you cannot query entries you have been asked to translate — do it yourself.
 
 Submit all translations via `mcp__isabelle_semantics__answer`."""
+
+#: The interpretation guides, `interpretation_guides/<name>.md`: how to read what
+#: Isabelle generates.  Read by name, so a guide missing from an install fails the
+#: import instead of leaving the agent uninformed.
+_GUIDES = ("isabelle-intro-elim-rules", "isabelle-datatype", "isabelle-record")
+_GUIDES_DIR = Path(__file__).resolve().parent / "interpretation_guides"
+
+
+def _reference(name: str) -> str:
+    text = (_GUIDES_DIR / f"{name}.md").read_text(encoding="utf-8").strip()
+    return f'<reference name="{name}">\n{text}\n</reference>'
+
+
+_SYSTEM_PROMPT = "\n\n".join([
+    _TASK,
+    "The references below explain how to read Isabelle's introduction and elimination "
+    "rules, and the constants and theorems that datatype, codatatype and record "
+    "definitions generate.",
+    *map(_reference, _GUIDES),
+    _INSTRUCTIONS])
 
 # Standing instructions for the judge session of the semantic change gate
 # (plan §5.4 step 3, §15.6): one entity, two descriptions, one verdict.
@@ -703,8 +727,8 @@ class InterpretationTask(AgentTask):
         self.task_group: asyncio.TaskGroup | None = None
 
     def session_started(self) -> None:
-        # Every fresh session must be told to load the skills: the first
-        # prompt it sees takes the first-turn form.
+        # A fresh session has seen no batch: its first prompt takes the
+        # first-turn form ("Informalize ...", not "Continue with ...").
         self._first_turn_sent = False
 
     def start_gate(self, idx: int) -> None:
@@ -789,7 +813,6 @@ class InterpretationTask(AgentTask):
             )
         self._first_turn_sent = True
         return (
-            f"Load the skills `isabelle-intro-elim-rules`, `isabelle-datatype`, and `isabelle-record`.\n"
             f'Informalize the following entities from Isabelle theory "{self.theory_longname}" (location: {self.unicode_file_path}).\n\n'
             f"Entries:\n{entries_text}\n\n"
             f"Submit translations via `mcp__isabelle_semantics__answer`."

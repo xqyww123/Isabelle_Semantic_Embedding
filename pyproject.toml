@@ -130,19 +130,6 @@ isabelle-semantics = "Isabelle_Semantic_Embedding.isabelle_semantics:main"
 Isabelle_Semantic_Embedding = ["embedding_config_template.yaml", "config_template.yaml",
                                "interpretation_config_template.yaml",
                                "libisabelle_vector.so",
-                               # The deformalisation agent runs with this directory as its
-                               # cwd and setting_sources=["project"], so the three skills
-                               # under .claude/ ARE its Isabelle knowledge -- without them
-                               # it still runs, just uninformed.  They never shipped before.
-                               #
-                               # The dot component must be spelled out: setuptools' glob
-                               # skips hidden entries, so "Agent_Interpretation_Dir/**/*"
-                               # silently matches NOTHING here.  Measured, not assumed.
-                               "Agent_Interpretation_Dir/.claude/**/*",
-                               # The same three skills, where the Codex backend looks for
-                               # them (<cwd>/.codex/skills/, discovered automatically).
-                               # It is a directory SYMLINK to ../.claude/skills, which
-                               # setuptools' glob follows -- so the files ship once in the
-                               # source tree and twice in the wheel, and the two can never
-                               # drift.  Same dot-component caveat as above.
-                               "Agent_Interpretation_Dir/.codex/**/*"]
+                               # The interpretation guides, read into the interpretation
+                               # agent's system prompt (semantic_interpretation._GUIDES).
+                               "interpretation_guides/*.md"]

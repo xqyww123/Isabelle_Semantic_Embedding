@@ -1,8 +1,3 @@
----
-name: isabelle-intro-elim-rules
-description: How to read Isabelle introduction and elimination rules
----
-
 # Reading Isabelle Introduction and Elimination Rules
 
 ## Operators

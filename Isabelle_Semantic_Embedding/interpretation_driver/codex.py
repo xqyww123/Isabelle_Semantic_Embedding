@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import uuid
+from pathlib import Path
 from typing import Any
 
-from openai_codex import ApprovalMode, AsyncCodex, Sandbox, TransportClosedError
+from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox, TransportClosedError
 from openai_codex.generated.v2_all import (
     ActiveTurnNotSteerableCodexErrorInfo,
     CodexErrorInfoValue,
@@ -44,10 +47,11 @@ from ..semantic_interpretation import (
     TransientAgentError,
 )
 from . import (
-    AGENT_DIR,
     SERVER_NAME,
     InterpretationDriver,
     accumulate_usage,
+    agent_cwd,
+    agent_home,
     register_interpretation_driver,
 )
 from .config import MissingPricing, pricing_of
@@ -77,6 +81,40 @@ _MSG_INVALID_REQUEST = (
 
 _MSG_SESSION_BUDGET = (
     "Semantic interpretation failed: the Codex session budget was exhausted.")
+
+_MSG_NO_LOGIN = (
+    "Semantic interpretation failed: Codex's login was not found at {path}. Run "
+    "'codex login', then retry. If Codex keeps its login in the system keyring "
+    "(cli_auth_credentials_store), set that to \"file\" first: semantic "
+    "interpretation runs Codex in a home of its own and passes it this file.")
+
+
+# --- Codex's home --------------------------------------------------------------
+
+def codex_home() -> Path:
+    """Codex's home for our sessions, `<agent home>/codex`: Codex reads its config,
+    instructions and skills from its home, and finds only the user's login here.
+
+    The login is a link to the user's `auth.json`, so a re-login is seen; Codex
+    0.144.4 saves auth.json with open(O_WRONLY|O_CREAT|O_TRUNC) (strace), so a
+    save by either side updates the one file.  Re-made on every call, atomically:
+    no stale link survives, and processes starting at once are safe."""
+    user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    login = (user_home / "auth.json").absolute()
+    if not login.is_file():
+        raise FatalAgentError(_MSG_NO_LOGIN.format(path=login))
+    home = agent_home() / "codex"
+    home.mkdir(parents=True, exist_ok=True)
+    link = home / f"auth.json.{uuid.uuid4().hex}"
+    link.symlink_to(login)
+    os.replace(link, home / "auth.json")
+    return home
+
+
+def codex_config() -> CodexConfig:
+    """How to start the app-server: in Codex's home for our sessions and the
+    agent home's working directory."""
+    return CodexConfig(env={"CODEX_HOME": str(codex_home())}, cwd=str(agent_cwd()))
 
 
 # --- error classification ---------------------------------------------------
@@ -200,6 +238,11 @@ class CodexDriver(InterpretationDriver):
     #: one, and has no published price.
     DEFAULT_MODEL = "gpt-5.6-sol"
 
+    #: Pinned like the Claude driver's effort.  In Codex's own home (`codex_home`)
+    #: no user config.toml supplies one, and gpt-5.6-sol's catalog default in
+    #: 0.144.4 is "low".
+    EFFORT = "high"
+
     #: 0.144.4 never sends `thread/compacted`, and hooks registered through the
     #: SDK are never executed by the headless app-server, so there is no signal
     #: at all when the conversation is compacted.  Measured, not assumed: 13
@@ -222,33 +265,27 @@ class CodexDriver(InterpretationDriver):
         self._session_id: str | None = None
         self._total = _ZERO_USAGE
 
-    async def __aenter__(self) -> "CodexDriver":
-        self._server = await InterpretationMCPServer.get_or_create()
-        self._session_id = self._server.allocate_session_id()
-        url = await self._server.register_session(
-            self._session_id, self.tools, self.task)
-        try:
-            codex = AsyncCodex()
-            await codex.__aenter__()
-            self._codex = codex
-            self._thread = await codex.thread_start(
-                model=self.model,
-                # A full REPLACEMENT of the built-in system prompt, not an
-                # addition: what we have is a specification of the translation
-                # task, and the 20 KB it replaces is coding-agent guidance that
-                # would only compete with it.  Measured to leave the shell and
-                # our MCP tools working.
-                base_instructions=self.system_prompt,
-                cwd=str(AGENT_DIR),
-                # read-only is the semantics we want -- the agent may read the
-                # theory sources and anything else on disk, and write nothing --
-                # and it restricts the network too.  Reads outside cwd are
-                # already permitted; no extra configuration achieves that (the
-                # key that looks as if it would is silently ignored).
-                sandbox=Sandbox.read_only,
-                # Never block waiting for an approval nobody can give.
-                approval_mode=ApprovalMode.deny_all,
-                config={"mcp_servers": {SERVER_NAME: {
+    def _thread_options(self, url: str) -> dict[str, Any]:
+        """`thread_start`'s arguments, given the URL of our MCP session."""
+        return dict(
+            model=self.model,
+            # A full REPLACEMENT of the built-in system prompt, not an
+            # addition: what we have is a specification of the translation
+            # task, and the 20 KB it replaces is coding-agent guidance that
+            # would only compete with it.  Measured to leave the shell and
+            # our MCP tools working.
+            base_instructions=self.system_prompt,
+            cwd=str(agent_cwd()),
+            # read-only is the semantics we want -- the agent may read the
+            # theory sources and anything else on disk, and write nothing --
+            # and it restricts the network too.  Reads outside cwd are
+            # already permitted; no extra configuration achieves that (the
+            # key that looks as if it would is silently ignored).
+            sandbox=Sandbox.read_only,
+            # Never block waiting for an approval nobody can give.
+            approval_mode=ApprovalMode.deny_all,
+            config={
+                "mcp_servers": {SERVER_NAME: {
                     "url": url,
                     "enabled": True,
                     # Required.  Without it every one of our tool calls is
@@ -256,7 +293,27 @@ class CodexDriver(InterpretationDriver):
                     # retries once, gives up, and the failed turn costs MORE
                     # than a successful one.
                     "default_tools_approval_mode": "approve",
-                }}})
+                }},
+                # Once per thread: the catalog marks the effort fixed mid-thread.
+                "model_reasoning_effort": self.EFFORT,
+                # No skill listing, whatever its source, and no AGENTS.md: what
+                # Claude sessions get from setting_sources=[] and no Skill tool.
+                # Codex 0.144.4; re-check after an openai-codex upgrade.
+                "skills": {"include_instructions": False},
+                "project_doc_max_bytes": 0,
+            })
+
+    async def __aenter__(self) -> "CodexDriver":
+        config = codex_config()
+        self._server = await InterpretationMCPServer.get_or_create()
+        self._session_id = self._server.allocate_session_id()
+        url = await self._server.register_session(
+            self._session_id, self.tools, self.task)
+        try:
+            codex = AsyncCodex(config)
+            await codex.__aenter__()
+            self._codex = codex
+            self._thread = await codex.thread_start(**self._thread_options(url))
             await self._check_tools_registered()
         except BaseException:
             await self._release()
