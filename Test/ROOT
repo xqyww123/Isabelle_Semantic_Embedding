@@ -71,3 +71,11 @@ session Semantic_Embedding_Test_Cache in Cache = Semantic_Embedding +
     Semantic_Embedding_Test
   theories [parallel_proofs = 0]
     Link_Finder_Cache_Test
+
+(* the search_visibility patch's hook (Search_Visibility_Hook_Test): on any Isabelle, without
+   the main session's AFP sessions; the patch's Semantic side is tested in
+   Search_Visibility/ROOT, which needs the patch *)
+session Semantic_Embedding_Test_Search_Visibility_Hook in Search_Visibility_Hook =
+  Semantic_Embedding +
+  theories
+    Search_Visibility_Hook_Test

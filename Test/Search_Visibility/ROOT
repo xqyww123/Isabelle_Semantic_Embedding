@@ -1,0 +1,7 @@
+(* Needs an Isabelle with the search_visibility patch, so it is not in Test/ROOT, whose
+   sessions `isabelle build -D Test` selects on any Isabelle.  Run it with
+       isabelle build -d . -D Test/Search_Visibility *)
+
+session Semantic_Embedding_Test_Search_Visibility = Semantic_Embedding +
+  theories
+    Semantic_Search_Visibility_Test

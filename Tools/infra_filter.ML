@@ -20,8 +20,9 @@ signature INFRA_FILTER = sig
      is_infra_locale: string -> bool,
      is_infra_dynamic_fact: string -> bool,
      is_infra_method: string -> bool,
-     (* The declaration-driven theorem drops only (see the definition); NONE
-        when no declaration can make it fire, so callers gate on its presence. *)
+     (* The theorem drops driven by declarations and by search_visibility only
+        (see the definition); NONE when none can fire, so callers gate on its
+        presence. *)
      is_declared_infra_thm: (string * thm -> bool) option,
      (* Which rule decided.  `is_uninterpreted_const` and the cascade are the two
         projections of the constant verdict; `is_infra_thm` is `is_some` of the
@@ -279,6 +280,11 @@ fun gen_infra_filters (context : Context.generic) =
     val locale_space = Locale.locale_space (Context.theory_of context)
     fun is_hidden space name =
       Long_Name.is_hidden (Name_Space.intern space name)
+    (* The table of the search_visibility patch, Semantic side: an entity set
+       invisible there is not retrievable (rule "search_invisible"). *)
+    val search_invisible = Search_Visibility_Hooks.is_invisible context
+    fun is_search_invisible space name = search_invisible (Name_Space.kind_of space, name)
+    val any_search_invisible = Search_Visibility_Hooks.any_invisible context
     (* Entity → declaring-theory membership in the marking, via the name-space
        entry rather than the spelling of the name: instantiation-generated
        names are qualified by type, not by declaring theory (e.g.
@@ -505,6 +511,9 @@ fun gen_infra_filters (context : Context.generic) =
         SOME result => result
       | NONE =>
           let val result =
+            (* first, so that nothing below can keep the constant or stop its
+               cascade: search_visibility has no undo *)
+            if is_search_invisible const_space name then Infra "search_invisible" else
             (* explicit declaration takes precedence over `preserved_set` *)
             case Symtab.lookup decl_consts name of SOME verdict => verdict | NONE =>
             (* The theory marking beats the veto too (owner ruling 2026-08-25,
@@ -628,6 +637,7 @@ fun gen_infra_filters (context : Context.generic) =
              [("declared",  fn () => decl_infra_thm thm),  (* matched by proposition *)
               ("concealed", fn () => Name_Space.is_concealed fact_space full_name),
               ("hidden",    fn () => is_hidden fact_space full_name),
+              ("search_invisible", fn () => is_search_invisible fact_space full_name),
               (* No accessible short name in this context (e.g. shadowed, or a
                  class-localized fact outside its locale): the agent cannot cite it
                  by name, so it is useless to surface. Facts.extern marks such
@@ -683,6 +693,7 @@ fun gen_infra_filters (context : Context.generic) =
       orelse Name_Space.is_concealed method_space name
       orelse is_hidden method_space name
       orelse String.isPrefix "??." (Name_Space.extern ctxt method_space name)
+      orelse is_search_invisible method_space name
 
     (* --- Theorem collections (dynamic facts): tool-internal blacklist --- *)
     (* A theorem collection is any dynamic fact (named_theorems or raw
@@ -731,18 +742,24 @@ fun gen_infra_filters (context : Context.generic) =
       orelse is_hidden fact_space name
       orelse String.isPrefix "??." (Facts.extern ctxt facts name)
       orelse is_from_marked_theory fact_space name
+      orelse is_search_invisible fact_space name
 
-    (* Exactly the decl-driven drops `is_infra_thm` adds — thm membership (by proposition)
-       + the cascade of DECLARED infra constants — and nothing else.  Used by the caller
-       (make_entity_callbacks) to drop declared-infra entries from the persistent thm/rule
-       caches, which the live KNN CACHED pass does not re-filter.  NONE when no
-       declaration can make it fire, so the caller's gate is this option.  (The name arg
-       is unused now that membership is by proposition; kept for the caller's signature.) *)
+    (* Exactly the drops `is_infra_thm` adds that can arise after a theorem was
+       cached -- from declarations (thm membership by proposition, the cascade of
+       DECLARED infra constants) and from search_visibility (an invisible fact
+       name, the cascade of invisible constants) -- and nothing else.  Used by the
+       caller (make_entity_callbacks) to drop such entries from the persistent
+       thm/rule caches, which the live KNN CACHED pass does not re-filter.  NONE
+       when none of them can fire, so the caller's gate is this option.  The name
+       is the fact's full name or the collection's. *)
     val is_declared_infra_thm =
-      if has_thm_decls orelse has_infra_const_decls
-      then SOME (fn (_, thm) =>
+      if has_thm_decls orelse has_infra_const_decls orelse any_search_invisible
+      then SOME (fn (name, thm) =>
              decl_infra_thm thm
-             orelse Term.exists_Const (is_declared_infra_const o fst) (Thm.prop_of thm))
+             orelse is_search_invisible fact_space name
+             orelse Term.exists_Const (fn (c, _) =>
+               is_declared_infra_const c orelse is_search_invisible const_space c)
+               (Thm.prop_of thm))
       else NONE
   in
     {is_uninterpreted_const = is_uninterpreted_const, is_infra_thm = is_infra_thm,
@@ -750,13 +767,16 @@ fun gen_infra_filters (context : Context.generic) =
      is_infra_type = fn name => Symtab.defined decl_types name
                                 orelse Name_Space.is_concealed type_space name
                                 orelse is_hidden type_space name
-                                orelse is_from_marked_theory type_space name,
+                                orelse is_from_marked_theory type_space name
+                                orelse is_search_invisible type_space name,
      is_infra_class = fn name => Name_Space.is_concealed class_space name
                                  orelse is_hidden class_space name
-                                 orelse is_from_marked_theory class_space name,
+                                 orelse is_from_marked_theory class_space name
+                                 orelse is_search_invisible class_space name,
      is_infra_locale = fn name => Name_Space.is_concealed locale_space name
                                   orelse is_hidden locale_space name
-                                  orelse is_from_marked_theory locale_space name,
+                                  orelse is_from_marked_theory locale_space name
+                                  orelse is_search_invisible locale_space name,
      is_infra_dynamic_fact = is_infra_dynamic_fact,
      is_infra_method = is_infra_method,
      is_declared_infra_thm = is_declared_infra_thm,

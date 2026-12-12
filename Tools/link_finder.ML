@@ -1244,6 +1244,8 @@ fun unprinted_links (F: finding) =
         SOME thy_name => not (member (op =) ["Pure", \<^unchecked_name>\<open>HOL.HOL\<close>] thy_name)
       | NONE => true);
     fun constants ts = Explain_Term.collect_constants keep (Context.Proof ctxt) (uncheck ts);
+    (*search_visibility, Semantic side: no link from an invisible locale or template*)
+    val invisible = Search_Visibility_Hooks.is_invisible (Context.Proof ctxt);
     val folded_constants = Syntax_Termtab.apply_unsynchronized_cache (constants o single);
     (*the constants of the dictionary's terms, in order: each once, with its key*)
     fun entities cs = distinct (op = o apply2 #2) (flat cs);
@@ -1268,40 +1270,48 @@ fun unprinted_links (F: finding) =
       end;
     fun link (el as {index = i, ...}: element) level
           (Note {node = j, binding, thms, ...}) =
-          let val S = #source (Vector.sub (#nodes W, j)) in
-            (case template_global_fact thy (template_name S binding (hd thms)) of
-              SOME gths =>
-                if length gths <> length thms then NONE
-                else
-                  let
-                    val (params, instance_constants) = node_texts j;
-                    (*D65: the equations Level 3 exact's pre-check applied*)
-                    val rws = (case level of Level3_Exact rws => rws | _ => []);
-                    val ents = entities (instance_constants :: map (folded_constants o #2) rws);
-                    val terms = map #3 params @ maps (fn (t, u) => [t, u]) rws @ map #1 ents;
-                  in
-                    SOME (named el level terms (nth gths i)
-                      (fn text => fn template => fn statement =>
-                        {template = template,
-                         statement = statement,
-                         source = S,
-                         note = (Binding.long_name_of binding, note_index (length thms) i),
-                         params =
-                           map (fn (v, name, t) => {verdict = v, name = name, text = text t})
-                             params,
-                         rewrites = map (apply2 text) rws,
-                         entities = map (apfst text) ents,
-                         level = level} : link))
-                  end
-            | NONE => NONE)
+          let
+            val S = #source (Vector.sub (#nodes W, j));
+            val template_fact = template_name S binding (hd thms);
+          in
+            if invisible (Markup.localeN, S) orelse invisible (Markup.factN, template_fact)
+            then NONE
+            else
+              (case template_global_fact thy template_fact of
+                SOME gths =>
+                  if length gths <> length thms then NONE
+                  else
+                    let
+                      val (params, instance_constants) = node_texts j;
+                      (*D65: the equations Level 3 exact's pre-check applied*)
+                      val rws = (case level of Level3_Exact rws => rws | _ => []);
+                      val ents = entities (instance_constants :: map (folded_constants o #2) rws);
+                      val terms = map #3 params @ maps (fn (t, u) => [t, u]) rws @ map #1 ents;
+                    in
+                      SOME (named el level terms (nth gths i)
+                        (fn text => fn template => fn statement =>
+                          {template = template,
+                           statement = statement,
+                           source = S,
+                           note = (Binding.long_name_of binding, note_index (length thms) i),
+                           params =
+                             map (fn (v, name, t) => {verdict = v, name = name, text = text t})
+                               params,
+                           rewrites = map (apply2 text) rws,
+                           entities = map (apfst text) ents,
+                           level = level} : link))
+                    end
+              | NONE => NONE)
           end
       | link (el as {index = i, ...}: element) level (Block_Lemma {name, thms}) =
-          SOME (named el level [] (nth thms i) (fn _ => fn template => fn statement =>
-            {template = template,
-             statement = statement,
-             source = "",
-             note = (Long_Name.base_name name, note_index (length thms) i),
-             params = [], rewrites = [], entities = [], level = level}));
+          if invisible (Markup.factN, name) then NONE
+          else
+            SOME (named el level [] (nth thms i) (fn _ => fn template => fn statement =>
+              {template = template,
+               statement = statement,
+               source = "",
+               note = (Long_Name.base_name name, note_index (length thms) i),
+               params = [], rewrites = [], entities = [], level = level}));
   in
     results |> map_filter (fn (el, Linked level, SOME t) => link el level t | _ => NONE)
   end;

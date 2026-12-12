@@ -1421,15 +1421,17 @@ fun make_entity_callbacks (init_context: Context.generic) (keep_method: string -
       val {entries = cached_entries0, intro = cached_intro0, elim = cached_elim0,
            induct = cached_induct0, case_ = cached_case0, facts = cached_facts} =
         Thm_Cache.get (Context.theory_of init_context)
-      (* Drop user-declared infra entries from the persistent caches.  The live KNN
-         CACHED pass (context.ML make_thm_like_callback) does NOT re-apply the infra
-         filter — it trusts entries were filtered at build time — so a declaration made
+      (* Drop user-declared infra entries, and entries search_visibility made
+         invisible, from the persistent caches.  The live KNN CACHED pass (context.ML
+         make_thm_like_callback) does NOT re-apply the infra filter — it trusts entries
+         were filtered at build time — so a declaration, or an invisible name, made
          after a fact was cached would otherwise still surface.  is_declared_infra_thm
-         adds exactly the decl-driven drops (name match + cascade of declared infra
-         constants) and is NONE when no declaration can fire, so without any `declare`
+         adds exactly those drops (proposition match + cascade of declared infra
+         constants; invisible fact name + cascade of invisible constants) and is NONE
+         when none can fire, so without any `declare` and with nothing invisible
          this is a no-op and runs are byte-identical.  The delta/dynamic-member lists
          below are recomputed live this run through is_infra_thm/is_infra_induct_thm,
-         which already see declarations. *)
+         which already see both. *)
       fun fact_base_name (Context_Callbacks.Fixed (nm, _)) = nm
         | fact_base_name (Context_Callbacks.Member_of_Dynamic coll) = coll
       fun drop_declared es =

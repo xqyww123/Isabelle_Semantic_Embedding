@@ -8,6 +8,19 @@ begin
 ML_file \<open>Tools/pide_state.ML\<close>
 
 ML_file \<open>Tools/Sledgehammer/sledgehammer_embedding_ctxt.ML\<close>
+ML_file \<open>Tools/search_visibility_hooks.ML\<close>
+
+\<comment> \<open>The search_visibility patch's table, when this Isabelle has the patch.\<close>
+ML \<open>
+  ML_Context.eval_source_in (SOME \<^context>) ML_Compiler.flags (Input.string
+    "Search_Visibility_Hooks.semantic := SOME \
+    \{is_invisible = fn context => \
+    \   Search_Visibility.is_invisible context Search_Visibility.Semantic, \
+    \ any_invisible = fn context => \
+    \   Search_Visibility.any_invisible context Search_Visibility.Semantic}")
+  handle ERROR _ => ()
+\<close>
+
 ML_file \<open>Tools/infra_filter.ML\<close>
 ML_file \<open>Tools/explain_term.ML\<close>
 ML_file \<open>Tools/entity_position.ML\<close>
