@@ -88,10 +88,10 @@ build:
 
 requirements:
   run:
-    # The first library version with the layered read facade (system/user
-    # layers, tombstones, `<prefix>/share/isabelle-semantic-data` discovery).
-    # Anything older never probes this payload's location at all.
-    - isabelle-semantic-embedding >=0.3.0
+    # The first library on Isabelle2026, the generation this payload is built
+    # for (owner, 2026-12-13); an Isabelle2025-2 install keeps the previous
+    # package.  The layered read facade itself dates from 0.3.0.
+    - isabelle-semantic-embedding >=0.6.0
   # rattler-build's name for conda-build's `run_constrained` (the first
   # dispatch failed on the old spelling).
   run_constraints:

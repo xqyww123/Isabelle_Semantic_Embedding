@@ -69,7 +69,7 @@ jobs:
           # Same floor as the data package's own run dependency: dispatching
           # before a compatible library is published must fail HERE, loudly.
           conda install -y -c https://conda-ci.qiyuan.me -c conda-forge \
-            "isabelle-semantic-embedding>=0.3.0"
+            "isabelle-semantic-embedding>=0.6.0"
           python -m pip install --quiet "huggingface_hub"
           isabelle-semantics --help >/dev/null
 
