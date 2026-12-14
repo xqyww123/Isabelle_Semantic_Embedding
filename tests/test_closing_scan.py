@@ -8,10 +8,10 @@ import pytest
 from Isabelle_Semantic_Embedding import isabelle_semantics as cli
 from Isabelle_Semantic_Embedding import semantic_interpretation as si
 from Isabelle_Semantic_Embedding.semantics import Semantic_DB, SemanticRecord
-from layered_db import cache, thm  # noqa: F401
+from layered_db import cache, thm, write_user  # noqa: F401
 from live_run import dry_scan, interpret_live, until_written
 from test_cross_version_migration import (
-    CONST, D0, D1, DG2, T1, W, _ctx, _events, _world, ent, ns, trec)
+    CONST, D0, D1, DG2, FINISHED, T1, W, H, _ctx, _events, _world, ent, ns, trec)
 from Isabelle_RPC_Host.universal_key import EntityKind
 
 pytestmark = pytest.mark.usefixtures("cache")
@@ -201,7 +201,9 @@ def test_fsck_reports_entities_stale_under_eff_star_in_finished_theories(
     old, new, pending, dep_open, no_version = (
         ns(T1, CONST, f"Tst.{n}") for n in ("old", "new", "pending", "dep_open", "no_version"))
     d_new, unfinished, wip = ns(D0, CONST, "Tst.d_new"), ns(D1, CONST, "Tst.u"), ns(W, CONST, "Tst.w")
-    t, via_d, interrupted = (thm([T1], n) for n in (b"stale", b"via_d", b"interrupted"))
+    t, via_d, interrupted, own = (thm([T1], n) for n in (b"stale", b"via_d", b"interrupted", b"own"))
+    X = H(0xd0)                     # finished, with no name in the registry
+    x_old, x_new = ns(X, CONST, "Tst.x_old"), ns(X, CONST, "Tst.x_new")
     _world({old: trec(CONST, "Tst.old", deps=[new], version=1, ia=1),
             new: trec(CONST, "Tst.new", version=2, ia=2),
             pending: trec(CONST, "Tst.pending", version=1),
@@ -210,6 +212,10 @@ def test_fsck_reports_entities_stale_under_eff_star_in_finished_theories(
             d_new: trec(CONST, "Tst.d_new", version=2, ia=2),
             via_d: trec(EntityKind.THEOREM, "Tst.via_d", deps=[d_new], version=1, ia=1,
                         consts=[("Tst.T", T1)]),
+            x_new: trec(CONST, "Tst.x_new", version=2, ia=2),
+            x_old: trec(CONST, "Tst.x_old", deps=[x_new], version=1, ia=1),
+            # stale through its own version: no dependency identifies a theory
+            own: trec(EntityKind.THEOREM, "Tst.own", version=3, ia=2, consts=[("Tst.T", T1)]),
             # not counted: a theorem-alike with no snapshot, a theory not finished,
             # a dependency in an unfinished theory, a WIP key, no version
             interrupted: trec(EntityKind.THEOREM, "Tst.interrupted", deps=[new], version=1,
@@ -218,12 +224,16 @@ def test_fsck_reports_entities_stale_under_eff_star_in_finished_theories(
             dep_open: trec(CONST, "Tst.dep_open", deps=[unfinished], version=1, ia=1),
             wip: trec(CONST, "Tst.w", deps=[new], version=1, ia=1),
             no_version: trec(CONST, "Tst.no_version", deps=[new])}, finished=[T1, D0, W])
-    assert si.eff_residue() == {T1: (3, 1), D0: (1, 0)}
+    write_user({X: FINISHED})
+    assert si.eff_residue() == {T1: (3, 1), D0: (1, 0), X: (1, 0), None: (1, 0)}
     monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
     with pytest.raises(SystemExit) as exc:
         cli.cmd_fsck(Namespace(system=False, fix=False))
     assert exc.value.code == 1
     output = capsys.readouterr().out
-    assert f"Tst.T ({T1.hex()[:8]}): 3 entities, 1 marked for the judge\n" in output
-    assert f"Tst.D ({D0.hex()[:8]}): 1 entity\n" in output
+    assert (f"      Tst.T ({T1.hex()[:8]}): 3 entities, 1 marked for the judge\n"
+            f"      Tst.D ({D0.hex()[:8]}): 1 entity\n"
+            f"      theory not in the registry ({X.hex()[:8]}): 1 entity\n"
+            "      theory not identified: 1 entity\n") in output
     assert "they are not a list of roots to re-run" in output
+    assert output.endswith("6 problems remain.\n")

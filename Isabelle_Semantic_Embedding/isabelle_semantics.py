@@ -961,10 +961,11 @@ def cmd_fsck(args: argparse.Namespace) -> None:
     row("entity stale under eff* in a finished theory", n_stale)
     if n_stale:
         names = _load_theory_names()
+        # Most entities first; theorem-alikes whose theory is not identified last.
         for theory, (n, pending) in sorted(
-                residue.items(), key=lambda pair: (-pair[1][0], pair[0] or b"")):
-            label = (f"{names.get(theory, 'Unknown theory')} ({theory.hex()[:8]})"
-                     if theory is not None else "Unknown theory")
+                residue.items(), key=lambda pair: (pair[0] is None, -pair[1][0], pair[0] or b"")):
+            label = (f"{names.get(theory, 'theory not in the registry')} ({theory.hex()[:8]})"
+                     if theory is not None else "theory not identified")
             unit = "entity" if n == 1 else "entities"
             note = f", {pending} marked for the judge" if pending else ""
             print(f"      {label}: {n} {unit}{note}")
@@ -1005,7 +1006,7 @@ def cmd_fsck(args: argparse.Namespace) -> None:
 
     print()
     if problems:
-        print(f"{problems} problem(s) remain.")
+        print("1 problem remains." if problems == 1 else f"{problems} problems remain.")
         sys.exit(1)
     print("All checks passed.")
 
