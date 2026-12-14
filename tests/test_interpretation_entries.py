@@ -52,7 +52,7 @@ def test_the_system_prompt_carries_the_guides_between_the_task_and_the_instructi
 
 
 def test_no_prompt_mentions_skills():
-    task = si.InterpretationTask(None, "f.thy", "T", b"", [_entry(EntityKind.THEOREM, "a")])
+    task = si.InterpretationTask(None, "f.thy", "T", b"", [_entry(EntityKind.THEOREM, "a")], epsilon=1)
     prompts = [si._SYSTEM_PROMPT, si._JUDGE_SYSTEM_PROMPT, task.build_prompt([0]),
                task.build_prompt([0])]
     assert not any("skill" in p.lower() for p in prompts)

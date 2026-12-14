@@ -328,8 +328,9 @@ class _Semantic_DB:
         # re-judge").
         version: 'int | None' = None
         # eff*(E) snapshot taken at this entity's own write, after its own
-        # mint, and raised if a dependency mints later in the same run
-        # (write-back discipline 4; SEMANTIC_CHANGE_GATE_PLAN.md §5.3.1).
+        # mint, and raised if it is stale later in the same run: a dependency
+        # mints, or the closing scan finds it stale (write-back discipline 4;
+        # SEMANTIC_CHANGE_GATE_PLAN.md §5.3.1, §5.3.3).
         interpreted_at: 'int | None' = None
         # Where this entity is declared in Isabelle source, as
         # (portable symbolic file path, line, byte column) -- archive/plans/ENTITY_POSITION_PLAN.md §1.

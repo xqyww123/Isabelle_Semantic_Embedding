@@ -18,14 +18,14 @@ import random
 import re
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 from filelock import FileLock, Timeout as _LockTimeout
 from Isabelle_RPC_Host import Connection, isabelle_remote_procedure
-from Isabelle_RPC_Host.universal_key import EntityKind, is_WIP, universal_key
+from Isabelle_RPC_Host.universal_key import EntityKind, is_thm_rule_key, is_WIP, universal_key
 from Isabelle_RPC_Host.unicode import pretty_unicode
 from claude_agent_sdk import SdkMcpTool, tool
 
@@ -45,6 +45,7 @@ from .semantics import (
     Semantic_DB,
     SemanticRecord,
     _resolve_embedding_config,
+    is_tombstone,
     unpack_thy_status,
 )
 from .snapshot_sync import INTERPRETATION_LOCK_NAME
@@ -578,6 +579,11 @@ class AgentTask:
         """Called by `_run_agent` when a fresh driver session opens (the first
         one and every recycle)."""
 
+    def close(self) -> bool:
+        """Called by `_run_agent` with the queue empty and no gate running.
+        True: it enrolled entries, and the session goes on with them."""
+        return False
+
     # --- supplied by the subclasses ---
 
     def format_entries(self, indices: Iterable[int]) -> str:
@@ -702,10 +708,12 @@ class InterpretationTask(AgentTask):
                  emb_store: 'Semantic_Vector_Store | None' = None,
                  run_state: RunState | None = None,
                  make_judge_driver: 'Callable[[JudgeTask], InterpretationDriver] | None' = None,
-                 migration: 'MigrationContext | None' = None):
+                 migration: 'MigrationContext | None' = None, epsilon: int):
         super().__init__(connection, file_path, theory_longname, theory_key,
                          entries, driver, model)
         self.migration = migration
+        self.epsilon = epsilon
+        self._close_round = 0
         self.unicode_file_path = unicode_file_path or file_path
         self._first_turn_sent = False
         # The gate's collaborators (plan §15.3): the vector store whose
@@ -725,6 +733,38 @@ class InterpretationTask(AgentTask):
         self.dependents = dependents or [[] for _ in entries]
         # The task group owning the gate tasks; `interpret_file` sets it.
         self.task_group: asyncio.TaskGroup | None = None
+
+    def stale_entries(self, state: int | None = None) -> Iterator[tuple[int, str, int | None]]:
+        """(index, criterion, eff*) of every entry, in `state` if given, that
+        `_scan_criterion` finds stale over `rec_cache` now."""
+        eff = _EffStar(self.rec_cache)
+        for i, entry in enumerate(self.entries):
+            if state is None or self.state[i] == state:
+                reason, snapshot = _scan_criterion(
+                    entry, self.rec_cache[entry.universal_key], eff, self.epsilon)
+                if reason is not None:
+                    yield i, reason, snapshot
+
+    def close(self) -> bool:
+        """The closing scan (SEMANTIC_CHANGE_GATE_PLAN.md §5.3.3): raise every
+        stale written entry's snapshot, then enrol every stale entry not
+        enrolled yet."""
+        # Compute all raises before changing any walls in the dependency graph.
+        raised = []
+        for i, reason, snapshot in list(self.stale_entries(_DONE)):
+            if reason != "eff" or snapshot is None:
+                raise FatalAgentError(detail=f"{self.entries[i].name} was written in this run, "
+                                             f"yet the scan criterion {reason!r} finds it stale")
+            raised.append(_raise_snapshot(self, i, snapshot))
+        enrolled = []
+        for i, _, _ in self.stale_entries(_NOT_ENROLLED):
+            self.enqueue(i)
+            enrolled.append(self.entries[i].universal_key)
+        if self.migration is not None:
+            self._close_round += 1
+            self.migration.log.event("close", theory=self.theory_longname,
+                                     round=self._close_round, raised=raised, enrolled=enrolled)
+        return bool(enrolled)
 
     def session_started(self) -> None:
         # A fresh session has seen no batch: its first prompt takes the
@@ -1127,8 +1167,7 @@ class _EffStar:
     ∪ store (parent §4.1).  A missing record contributes 0 (§4.4:
     infrastructure targets carry no record by design).
 
-    Folding a cycle to a max is lossless for INTRA-SCC signal (SCC members
-    are defined by one command and bump together), but memo finalization must
+    Folding a cycle to a max preserves the INTRA-SCC signal, but memo finalization must
     be SCC-wide: a node memoized before its SCC root pops misses contributions
     reachable only through the back edge (an SCC-mate's external dep), and the
     poisoned memo then serves every later lookup -- the order-dependent
@@ -1227,8 +1266,7 @@ class _EffStar:
                     # lowers the parent's lowlink.  The parent is necessarily
                     # OUTSIDE this SCC -- a parent inside it would have pulled
                     # low[k] below index[k] -- so this edge, and only this
-                    # edge, takes the wall test; inside an SCC the members are
-                    # defined by one command and bump together, so no wall.
+                    # edge, takes the wall test; inside an SCC there is no wall.
                     v = val[k]
                     while True:
                         m = scc.pop()
@@ -1257,6 +1295,89 @@ class _EffStar:
             if v > best:
                 best = v
         return best
+
+    def stale(self, rec: SemanticRecord, deps: list[bytes] | None,
+              epsilon: int) -> tuple[bool, int]:
+        """Whether `rec` with direct deps `deps` is stale under eff*, and that
+        eff*; a version-less record reads ε."""
+        snapshot = self.eff_value(rec.version or epsilon, deps)
+        return snapshot > (rec.interpreted_at or 0), snapshot
+
+
+def _scan_criterion(e: Entry, rec: SemanticRecord | None, eff: _EffStar,
+                    epsilon: int) -> tuple[str | None, int | None]:
+    """The scan's staleness test for wire entry `e` and its record: the
+    criterion that finds it stale ("uncached", "digest", "deps", "eff") or
+    None, and eff* when computed."""
+    if rec is None or rec.interpretation is None:
+        return "uncached", None
+    if e.semantic_digest is None and not e.deps:
+        return None, None
+    if e.semantic_digest is not None and rec.semantic_digest != e.semantic_digest:
+        # Changed -- or a record that never had a digest: its text was written
+        # for content nobody can reconstruct, stale by §4.4.
+        return "digest", None
+    # Unified dep criterion (§4.3): with the digest equal the dep names are
+    # unchanged (I3), so a difference means a target's key moved (a
+    # WIP<->persistent flip); the eff* walk would read the old key forever.
+    if rec.deps is not None and set(rec.deps) != set(e.deps or []):
+        return "deps", None
+    stale, snapshot = eff.stale(rec, e.deps, epsilon)
+    return "eff" if stale else None, snapshot
+
+
+def eff_residue() -> dict[bytes | None, tuple[int, int]]:
+    """CLOSING_SCAN_PLAN.md §4.2: records stale under eff* in finished theories,
+    by the theory hash fsck reports them under (None: not identified), as
+    (entities, of them marked for the judge)."""
+    from functools import cache
+
+    from .migration import TRACKED_KINDS, _finished
+
+    result: dict[bytes | None, tuple[int, int]] = {}
+    with Semantic_DB._ensure_env().begin() as txn:
+        epsilon = Semantic_DB._unpack_counter(txn.get(Semantic_DB.COUNTER_KEY))
+
+        @cache
+        def finished(h: bytes) -> bool:
+            return _finished(txn, h)
+
+        class ResidueEff(_EffStar):
+            # Reads this transaction; caches only what eff* reads.
+            def _rec_of(self, k: bytes) -> SemanticRecord | None:
+                if k not in self.rec_cache:
+                    raw = txn.get(k)
+                    r = None if raw is None or is_tombstone(raw) else Semantic_DB._decode(raw)
+                    self.rec_cache[k] = r and SemanticRecord(
+                        r.kind, "", None, None, deps=r.deps, version=r.version,
+                        interpreted_at=r.interpreted_at)
+                return self.rec_cache[k]
+
+        eff = ResidueEff({})
+        for key, raw in txn.cursor():
+            if len(key) <= 16 or is_WIP(key) or is_tombstone(raw):
+                continue
+            rec = Semantic_DB._decode(raw)
+            if rec.version is None:
+                continue
+            if rec.kind in TRACKED_KINDS:
+                theory = key[:16]
+                if not finished(theory):
+                    continue
+            elif is_thm_rule_key(key) and rec.interpreted_at is not None:
+                theory = None
+            else:
+                continue
+            if any(not finished(d[:16]) for d in rec.deps or [] if eff._rec_of(d) is not None):
+                continue
+            if not eff.stale(rec, rec.deps, epsilon)[0]:
+                continue
+            if theory is None:
+                theory = next((d[:16] for d in rec.deps or []
+                               if eff._contrib(d, eff.eff_uk(d)) > (rec.interpreted_at or 0)), None)
+            n, pending = result.get(theory, (0, 0))
+            result[theory] = n + 1, pending + (rec.interpreted_at is None)
+    return result
 
 
 def _statement(e: Entry, rec: 'SemanticRecord | None') -> 'str | None':
@@ -1433,13 +1554,29 @@ def _write(task: InterpretationTask, idx: int, rec: 'SemanticRecord | None',
     return judged and verdict is _Verdict.CHANGED
 
 
+def _raise_snapshot(task: InterpretationTask, idx: int, ia: int) -> tuple[bytes, int | None, int]:
+    """Set written entry `idx`'s `interpreted_at` to `ia` (§5.3.1): a gate-field
+    write, no mint; returns (key, before, after) for the event log."""
+    entry = task.entries[idx]
+    key = entry.universal_key
+    r = task.rec_cache[key]
+    assert r is not None, "done means written and put back into rec_cache"
+    with _note_on_failure(f"while raising the interpreted_at snapshot of {entry.name}"), \
+         Semantic_DB.gate_write() as w:
+        task.rec_cache[key] = w.update_gate_fields(
+            key, semantic_digest=r.semantic_digest, deps=r.deps,
+            version=r.version, interpreted_at=ia,
+            baseline_interpretation=r.baseline_interpretation)
+    return key, r.interpreted_at, ia
+
+
 def _propagate(task: InterpretationTask, idx: int) -> None:
     """Entry `idx` minted (§5.3.1): each of its theory-internal direct
     dependents is enrolled (not enrolled yet), left to its own coming write
     (queued, sent, gating -- that write recomputes eff* from `rec_cache`), or
     has its `interpreted_at` raised to the eff* that now includes the mint
     (done) -- a gate-field write, no mint, no re-interpretation, and nothing
-    beyond it: a dependent's own dependents were handled at its own verdict."""
+    beyond it here. The closing scan checks any remaining stale entries."""
     enrolled: list[bytes] = []
     pending: list[bytes] = []
     raised: list[tuple[bytes, int | None, int]] = []
@@ -1452,13 +1589,7 @@ def _propagate(task: InterpretationTask, idx: int) -> None:
             r = task.rec_cache[ej.universal_key]
             assert r is not None, "done means written and put back into rec_cache"
             ia = _EffStar(task.rec_cache).eff_value(r.version or 0, r.deps)
-            with _note_on_failure(f"while raising the interpreted_at snapshot of {ej.name}"), \
-                 Semantic_DB.gate_write() as w:
-                task.rec_cache[ej.universal_key] = w.update_gate_fields(
-                    ej.universal_key, semantic_digest=r.semantic_digest, deps=r.deps,
-                    version=r.version, interpreted_at=ia,
-                    baseline_interpretation=r.baseline_interpretation)
-            raised.append((ej.universal_key, r.interpreted_at, ia))
+            raised.append(_raise_snapshot(task, j, ia))
         else:
             pending.append(ej.universal_key)
     if task.migration is not None:
@@ -1604,9 +1735,10 @@ def _stop_if_cancelled() -> None:
 
 async def _run_agent(make_driver: Callable[[], InterpretationDriver],
                      task: AgentTask) -> None:
-    """Drive agent sessions over `task`'s queue until it is empty and every
-    gate has finished (plan §5.3): one turn per batch, the batch's unanswered
-    entries retried, the session kept open while a gate may still enrol.
+    """Drive agent sessions over `task`'s queue until it is empty, every gate
+    has finished and the closing scan enrols nothing (plan §5.3, §5.3.3): one
+    turn per batch, the batch's unanswered entries retried, the session kept
+    open while a gate or the closing scan may still enrol.
 
     `make_driver` builds a FRESH driver per attempt — every recycle path below
     re-enters through it, which is what discards a poisoned conversation; the
@@ -1624,6 +1756,15 @@ async def _run_agent(make_driver: Callable[[], InterpretationDriver],
                     batch = task.next_batch()
                     if not batch:
                         if not task.gates_running:
+                            try:
+                                enrolled = task.close()
+                            except FatalAgentError:
+                                raise
+                            except Exception as exc:
+                                # A store failure, not the session's: recycling cannot help.
+                                raise FatalAgentError(detail=f"closing scan: {exc!r}") from exc
+                            if enrolled:
+                                continue
                             break
                         await task.wait_for_progress()
                         continue
@@ -1775,34 +1916,8 @@ async def interpret_file(
     seeds: list[int] = []
     scanned: list[dict[str, Any]] = []      # the `scan` events (migration plan §3.12)
     for i, (e, rec) in enumerate(zip(entries, recs)):
-        has_gate_fields = e.semantic_digest is not None or bool(e.deps)
+        stale, eff_star = _scan_criterion(e, rec, eff, epsilon)
         cached = rec is not None and rec.interpretation is not None
-        # Which criterion finds the record stale; None: it serves.
-        stale: str | None = None if cached else "uncached"
-        eff_star: int | None = None         # eff*, when the scan computes it
-        if cached and has_gate_fields:
-            assert rec is not None
-            if e.semantic_digest is not None and (
-                    rec.semantic_digest is None or
-                    rec.semantic_digest != e.semantic_digest):
-                # Changed -- or a record that never had a digest: its text was
-                # written for content nobody can reconstruct, stale by §4.4.
-                stale = "digest"
-            elif rec.deps is not None and set(rec.deps) != set(e.deps or []):
-                # Unified dep criterion (§4.3): every stored edge is compared,
-                # by value, against the target's CURRENT universal key as the
-                # scan just resolved it.  With the digest equal, the dep NAME
-                # set is unchanged (invariant I3), so a set difference here
-                # means some target's KEY moved -- typically a WIP<->persistent
-                # flip re-keying the target.  Without this, the version walk
-                # would query the OLD key forever and read silence: the dead
-                # edge.  Re-interpretation stores the current uks (the gate's
-                # write takes deps off the wire entry), which heals the edge.
-                stale = "deps"
-            else:
-                eff_star = eff.eff_value(rec.version or epsilon, e.deps)
-                if eff_star > (rec.interpreted_at or 0):
-                    stale = "eff"
         if stale is None:
             assert rec is not None
             results[i] = rec.interpretation
@@ -1924,7 +2039,7 @@ async def interpret_file(
             rec_cache=rec_cache, dependents=dependents,
             emb_store=emb_store, run_state=run_state,
             make_judge_driver=make_judge_driver,
-            migration=migration,
+            migration=migration, epsilon=epsilon,
         )
         for i in not_enrolled:
             task.results[i] = results[i]
@@ -1995,7 +2110,9 @@ async def interpret_file(
         # restructured.  "Answered" is not "durable" (D14): the certificate
         # that licenses mark_interpreted is that every gate joined without
         # raising (the group above) AND every entry is written or was in
-        # the store to begin with -- the state clause asserted here.
+        # the store to begin with -- the state clause asserted here -- AND
+        # no entry is stale by the scan criterion (the closing scan's
+        # outcome, §5.3.3).
         # ANYONE RELAXING THIS must also revisit semantic_store.ML's
         # `val (_, _, current, cumulative)` and interpret_cone's
         # unconditional mark_interpreted.
@@ -2005,6 +2122,10 @@ async def interpret_file(
                 [task.entries[i].name for i in missing]))
         assert all(s in (_DONE, _NOT_ENROLLED) for s in task.state), \
             "every gate joined, yet an answered entry was not written"
+        stale = next(task.stale_entries(), None)
+        if stale is not None:
+            raise RuntimeError(f"{task.entries[stale[0]].name} is still stale at completion "
+                               f"(scan criterion {stale[1]!r})")
         # Cost is flushed per turn by the driver, so this is normally
         # a no-op flush; it still returns the up-to-date cumulative totals.
         cum = task.write_cost()

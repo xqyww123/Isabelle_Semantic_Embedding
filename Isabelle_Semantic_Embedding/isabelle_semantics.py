@@ -953,6 +953,26 @@ def cmd_fsck(args: argparse.Namespace) -> None:
               "way as\n"
               "         semantics.lmdb — a whole-store key change leaves exactly this trace.")
 
+    from Isabelle_Semantic_Embedding.semantic_interpretation import eff_residue
+
+    residue = eff_residue()
+    n_stale = sum(n for n, _ in residue.values())
+    print("\n[needs re-interpretation]")
+    row("entity stale under eff* in a finished theory", n_stale)
+    if n_stale:
+        names = _load_theory_names()
+        for theory, (n, pending) in sorted(
+                residue.items(), key=lambda pair: (-pair[1][0], pair[0] or b"")):
+            label = (f"{names.get(theory, 'Unknown theory')} ({theory.hex()[:8]})"
+                     if theory is not None else "Unknown theory")
+            unit = "entity" if n == 1 else "entities"
+            note = f", {pending} marked for the judge" if pending else ""
+            print(f"      {label}: {n} {unit}{note}")
+        print("Some semantic records are stale. The theories listed above identify where\n"
+              "staleness was detected; they are not a list of roots to re-run. Re-run\n"
+              "collection using the full set of roots used to build this database:\n\n"
+              "  isabelle-semantics collect --migrate-on-hash-change --reinterpret <roots>")
+
     db_bytes = os.path.getsize(os.path.join(SEMANTICS_DB_PATH, "data.mdb"))
     pct = 100.0 * db_bytes / SEMANTICS_MAP_SIZE
     print(f"\n  semantics.lmdb size {db_bytes / 1024 ** 2:.1f} MiB / "
@@ -960,7 +980,7 @@ def cmd_fsck(args: argparse.Namespace) -> None:
           f"{'   ** writes fail once this reaches 100% **' if pct > 80 else ''}")
 
     problems = (len(missing_from_index) + len(stale_in_index)
-                + len(c.xor_mismatches) + c.legacy_xor)
+                + len(c.xor_mismatches) + c.legacy_xor + n_stale)
 
     if args.fix:
         repaired = 0

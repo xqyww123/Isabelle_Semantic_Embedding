@@ -15,6 +15,7 @@ from Isabelle_RPC_Host.universal_key import EntityKind
 from Isabelle_RPC_Host.universal_key import xor_theory_prefix
 from layered_db import (  # noqa: F401
     cache, reg, reset_singletons, thm, write_user, write_user_registry)
+from live_run import dry_scan, interpret_live
 
 # Every test runs on an isolated store: the migration context reads the registry
 # and the store as soon as it is built, and `end_migration` writes.
@@ -701,7 +702,7 @@ def test_dry_path_target_in_a_finished_theory(cache):  # noqa: F811
 # --- §3.8: migrated_from through the gate's write ---
 
 def _written(rec, verdict, entry) -> 'S.SemanticRecord':
-    task = SI.InterpretationTask(None, "/tmp/T.thy", "Tst.T", T1, [entry])  # type: ignore[arg-type]
+    task = SI.InterpretationTask(None, "/tmp/T.thy", "Tst.T", T1, [entry], epsilon=1)  # type: ignore[arg-type]
     task.rec_cache[entry.universal_key] = rec
     if rec is not None:
         write_user({entry.universal_key: S.Semantic_DB._encode(rec)})
@@ -881,18 +882,11 @@ def _dry_world():
             ent(EntityKind.THEOREM, "Tst.t", th1, digest=None, deps=[C1])]
 
 
-def _interpret_dry(ctx, entries) -> int:
-    n = asyncio.run(SI.interpret_file(_HostConnection(), "/tmp/T.thy", "Tst.T",  # type: ignore[arg-type]
-                                      T1, entries, dry_run=True, migration=ctx))
-    assert isinstance(n, int)
-    return n
-
-
 def test_dry_run_counts_over_the_in_memory_copies_and_writes_nothing(cache):  # noqa: F811
     entries = _dry_world()
     before = _snapshot()
     ctx = _ctx([("Pure", P1), ("Tst.T", T1)], dry_run=True)
-    assert _interpret_dry(ctx, entries) == 1                  # only e is sent
+    assert dry_scan(T1, entries, ctx) == 1                  # only e is sent
     assert _snapshot() == before
     lines = ctx.summary(str(cache))
     assert lines[:2] == [
@@ -931,7 +925,7 @@ def test_dry_run_then_live_run_leaves_what_a_live_run_leaves(cache, tmp_path):  
         entries = _dry_world()
         theories = [("Pure", P1), ("Tst.T", T1)]
         if dry_first:
-            _interpret_dry(_ctx(theories, dry_run=True), entries)
+            dry_scan(T1, entries, _ctx(theories, dry_run=True))
         _migrate(entries, ctx=_ctx(theories))
         return _snapshot()
     assert run(True) == run(False)
@@ -1060,12 +1054,6 @@ import hashlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
-
-import numpy as np  # noqa: E402
-
-from Isabelle_Semantic_Embedding.interpretation_driver import (  # noqa: E402
-    InterpretationDriver, accumulate_usage)
 
 _HEAD = {"t", "run", "ev"}
 _ABSENT_ENTRY = {"old_key", "predecessor", "old_digest", "new_digest", "p2", "deps", "created",
@@ -1086,6 +1074,7 @@ _FIELDS = {
     "gate": {"theory", "key", "row", "similarity", "verdict", "why", "rounds", "version_before",
              "version_after", "interpreted_at", "migrated_from", "minted"},
     "propagate": {"theory", "key", "enrolled", "pending", "raised"},
+    "close": {"theory", "round", "raised", "enrolled"},
     "experience": {"old_key", "new_key", "outcome", "vector_stores"},
     "theory_end": {"theory", "seconds", "seeds", "line"},
     "run_end": {"kinds", "counter", "seconds"},
@@ -1127,7 +1116,7 @@ def test_a_dry_run_logs_every_event_it_has_with_the_documented_fields(cache):  #
     entries = _dry_world()
     th1 = entries[2].universal_key
     ctx = _ctx([("Pure", P1), ("Tst.T", T1)], dry_run=True)
-    _interpret_dry(ctx, entries)
+    dry_scan(T1, entries, ctx)
     lines = ctx.summary(str(cache))
     evs = _events(cache)
     assert {e["ev"] for e in evs} == _DRY_EVENTS
@@ -1161,53 +1150,6 @@ def test_a_dry_run_logs_every_event_it_has_with_the_documented_fields(cache):  #
 
 # The live fixture: c's definition changed (its judge says "different", so it mints and
 # enrols its dependents e and t); e copies unchanged (its judge says "same"); f is new.
-
-class _Agent(InterpretationDriver):
-    """Answers every entry of the turn with "new <name>"; each turn bills the same."""
-
-    async def run_turn(self, prompt: str) -> None:
-        for i in self.task.unanswered_in_batch():
-            self.task.on_answer(i, "new " + self.task.entries[i].name)
-        accumulate_usage(self.task, input_tokens=100, cache_creation_tokens=10,
-                         cache_read_tokens=20, output_tokens=30, cost_usd=0.5)
-
-
-class _Judge(InterpretationDriver):
-    """Says "same" for every entity but Tst.c."""
-
-    async def run_turn(self, prompt: str) -> None:
-        name = self.task.entries[0].name
-        await self.tools[0].handler({"same": name != "Tst.c", "why": f"judged {name}"})
-        accumulate_usage(self.task, input_tokens=5, output_tokens=1, cost_usd=0.25)
-
-
-class _LiveConnection:
-    """What interpret_file's live path touches: the host logger, and the prefilter's
-    embedding service, whose every pair has the cosine 0.95 (the judge decides)."""
-
-    class server:
-        logger = _DOUBLES_LOGGER
-
-    async def semantic_vector_store(self, *, warn: bool = True):
-        async def embed(docs, *, role):
-            return SimpleNamespace(vectors=np.array([[1.0, 0.0], [0.95, (1 - 0.95**2) ** 0.5]]))
-        return SimpleNamespace(emb_provider=SimpleNamespace(embed=embed))
-
-
-def _interpret_live(monkeypatch, tmp_path, ctx, entries):
-    monkeypatch.setattr(SI, "interpretation_driver_override", "")
-    monkeypatch.delenv("INTERPRETATION_DRIVER", raising=False)
-    monkeypatch.setattr(SI, "_JUDGE_SESSIONS", asyncio.Semaphore(4))
-
-    def make(name, *, task, **kw):
-        return (_Judge if isinstance(task, SI.JudgeTask) else _Agent)(task=task, **kw)
-    monkeypatch.setattr(SI, "make_interpretation_driver", make)
-    thy = tmp_path / "T.thy"
-    thy.write_text("theory T imports Main begin\nend\n")
-    return asyncio.run(SI.interpret_file(_LiveConnection(), str(thy), "Tst.T",  # type: ignore[arg-type]
-                                         T1, entries, migration=ctx))
-
-
 E0, E1 = ns(T0, CONST, "Tst.e"), ns(T1, CONST, "Tst.e")
 F1 = ns(T1, CONST, "Tst.f")
 
@@ -1229,7 +1171,7 @@ def _live_world(cache):
 def test_a_live_run_logs_every_event_with_the_documented_fields(cache, monkeypatch, tmp_path):  # noqa: F811
     th1, exp, entries = _live_world(cache)
     ctx = _ctx([("Pure", P1), ("Tst.T", T1)])
-    _interpret_live(monkeypatch, tmp_path, ctx, entries)
+    interpret_live(monkeypatch, tmp_path, T1, ctx, entries)
     ctx.summary(str(cache))
     evs = _events(cache)
     assert {e["ev"] for e in evs} == set(_FIELDS)
@@ -1271,7 +1213,7 @@ def test_a_live_run_logs_every_event_with_the_documented_fields(cache, monkeypat
 
 def test_a_run_without_the_switch_writes_no_log(cache, monkeypatch, tmp_path):  # noqa: F811
     _, _, entries = _live_world(cache)
-    _interpret_live(monkeypatch, tmp_path, None, entries)
+    interpret_live(monkeypatch, tmp_path, T1, None, entries)
     asyncio.run(SI.interpret_file(_HostConnection(), "/tmp/T.thy", "Tst.T",  # type: ignore[arg-type]
                                   T1, entries, dry_run=True))
     assert not (cache / "migration_stats").exists()
@@ -1290,3 +1232,20 @@ def test_a_failing_theory_ends_its_events_with_the_error(cache, monkeypatch):  #
     end = _events(cache)[-1]
     assert (end["ev"], end["theory"], end["error"]) == (
         "theory_end", "Tst.A", f"FatalAgentError: {raised.value}")
+
+
+def test_a_copy_whose_scc_mate_is_first_written_later_ends_fresh(cache, monkeypatch, tmp_path):  # noqa: F811
+    a0, b0 = (ns(T0, CONST, f"Tst.{n}") for n in "ab")
+    a, b, d = (ns(T1, CONST, f"Tst.{n}") for n in "abd")
+    _world({a0: trec(CONST, "Tst.a", deps=[a0, b0], version=1, ia=1),
+            b0: trec(CONST, "Tst.b", deps=[b0, a0], version=1, ia=1)})
+    with S.Semantic_DB.gate_write() as w:
+        assert w.mint() == 2
+    entries = [ent(CONST, "Tst.a", a, deps=[a, b]),
+               ent(CONST, "Tst.b", b, deps=[b, a, d]),
+               ent(CONST, "Tst.d", d, deps=[d])]
+    interpret_live(monkeypatch, tmp_path, T1, _ctx([("Tst.T", T1)]), entries, changed=())
+    evs = _events(cache)
+    assert _one(evs, "scan", a)["stale"] is None
+    assert a.hex() in next(e["enrolled"] for e in evs if e["ev"] == "close")
+    assert dry_scan(T1, entries) == 0

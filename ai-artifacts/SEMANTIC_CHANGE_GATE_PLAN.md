@@ -117,7 +117,7 @@ cone; the interpretation lock (§8) serialises runs per database.
 | D10 | **Failure principle**: nothing ever mints a version silently or hides a failure — a mint happens only on the gate's explicit CHANGED verdict; an outcome the gate could not judge is CHANGED (conservative) and is logged; an answer whose gate did not finish is never written (D14), so the next scan re-lists the entity by the very criterion that enrolled it (§5.4, §6.4) |
 | D11 | **Corrections** (revised 2026-09-09): a re-submitted answer is an answer — it re-runs the entity's gate, the same procedure as the first answer.  The gate compares interpretation texts, not definitions, so a correction can change the verdict: it may mint and propagate like any other verdict.  No text-only write and no separate correction path.  A correction arriving while the entity's gate is running is picked up and judged by that gate, never adopted by it (§5.4).  A byte-identical resubmission starts nothing.  No drain |
 | D12 | **One entity per judge session** (2026-09-08): the judge compares exactly one (baseline, fresh) pair per session, in a fresh agent session each time; the session is started the moment the entity's answer arrives.  At most **40** judge sessions run at once (user's ruling after the rev 5 review: a process-wide `asyncio.Semaphore(40)` around §5.4 step 3 only; gates still start the instant an answer arrives, so the ordering and termination arguments of §5.3 are untouched) |
-| D13 | **Work queue** (2026-09-08): the scan enrols only the seed set, in wire order; a CHANGED verdict enrols the entity's theory-internal direct dependents; no closure, no topological order.  A dependent already written this run is not re-interpreted: its `interpreted_at` is raised to the current eff\* (§5.3.1).  Every entity is interpreted at most once per run (the LLM is asked once; the entity's gate runs once per accepted correction, D11) |
+| D13 | **Work queue** (2026-09-08): the scan enrols only the seed set, in wire order; a CHANGED verdict enrols the entity's theory-internal direct dependents; no closure at mint time and no topological order. A written entry is not re-interpreted: its `interpreted_at` is raised if needed. The closing scan raises stale written entries and enrols stale entries not yet enrolled (§5.3.3). Every entity is interpreted at most once per run (the LLM is asked once; the entity's gate runs once per accepted correction, D11) |
 | D14 | **One write per verdict** (2026-09-08; wording adjusted 2026-09-09 for D11): an entity's record is written when its verdict is known, with the interpretation text and the gate fields together; nothing about it is written before.  One answer, one verdict, one write — so a corrected entity is written once per gate (D11) and never otherwise |
 | D15 | **Entries outside the four tracked kinds** (2026-09-08): theorem-alike entries, WIP collections / methods and persistent-theory entries keep today's behaviour exactly: written when their answer arrives, no judge, no mint, no baseline; theorem-alike carry `version` (stored or ε) and `interpreted_at`, the other two carry `None` everywhere (§3) |
 | D16 | Startup check (2026-09-08): `_resolve_embedding_config` gains `warn=True`; the startup check calls it with `warn=False` so text §12 #4 is printed once, not on top of the function's own warning (§5.6) |
@@ -161,7 +161,8 @@ interpretation text and the wire fields together with the gate fields (D14);
 
 The last two rows are today's behaviour (D15).  Every written entity is
 subject to the snapshot raise of §5.3.1 when a dependency mints later in the
-run.
+run, and to the closing scan's raise (§5.3.3) when it is stale at the end of
+the run.
 
 A correction (D11) re-enters this table with R = what its first gate wrote,
 so its row may differ from the first gate's: an entity this run first wrote
@@ -198,9 +199,9 @@ shape, memo and cost unchanged; no extra database read.
 **Scope of the verification.**  Its soundness, forced-CHANGED equivalence,
 order independence and compatibility results were measured on a prototype that
 kept today's scan-time mint.  This plan removes that mint, so the soundness of
-*enrolment* rests on §5.3.1's argument (a stale entity is a seed or is
-enrolled by the mint that made it stale; a written entity's snapshot is
-raised); the ported tests (§10) drive the production scan and the queue.
+*enrolment* rests on direct propagation (§5.3.1) and the closing scan (§5.3.3).
+The latter raises the snapshots of stale written entries and enrols the
+remaining stale entries; the tests (§10) drive the production scan and queue.
 
 Parent plan: §4.1 → eff\*; §4.2 I2 ("mint when the gate says changed"), I3
 reworded (§11).
@@ -239,9 +240,11 @@ walls its dependents when the record carries a baseline; a record predating
 the gate (digest, no baseline) is forced CHANGED and mints (§3 row 2).  That
 is the designed path.
 
-Why no closure: a dependent of a seed is enrolled the moment the seed's
-verdict is CHANGED (§5.3.1); until then the seed's record, which still looks
-fresh, is rightly a wall.  Why the run is bounded: an entity is interpreted at
+Why no closure at scan time: a direct dependent of a seed is enrolled when the
+seed's verdict is CHANGED (§5.3.1). Until then the seed's record is a wall while
+it still looks fresh. The closing scan (§5.3.3) catches stale entries not reached
+by direct propagation, including after a dependency's first write.
+Why the run is bounded: an entity is interpreted at
 most once per run (§5.3.1), versions are minted only at verdicts, and a path
 from an entry of T to an entry of T cannot leave T.  Gate runs and mints are
 bounded by the number of SUBMISSIONS rather than by the entity count, because
@@ -257,7 +260,7 @@ theory, against the store state the dry run read, every counted seed is
 sent (dependents are not counted: whether a change propagates is decided
 by the gate after re-interpretation, which a dry run never runs).  Summed over a cone it is
 **neither bound** (step-8 review, 2026-09-12): the live run can send more (a
-CHANGED verdict enrols dependents) or fewer -- `schedule_dag` scans a
+CHANGED verdict or the closing scan enrols more entries) or fewer -- `schedule_dag` scans a
 descendant theory only after its ancestors' writes, and an ancestor's
 UNCHANGED verdict raises its `interpreted_at` to eff\*, walling off a
 dependent in the later theory that the dry run had counted.  It is exact at
@@ -284,7 +287,9 @@ unanswered; the turn ends when the batch is answered.
 loop:
   batch := entries sent but unanswered (only after a recycle) ++ take(queue, up to _BATCH_SIZE)
   if batch is empty:
-      if no entry is sent-unanswered and no gate is running: break
+      if no entry is sent-unanswered and no gate is running:
+          if the closing scan enrols nothing: break
+          continue
       wait until a gate enrols an entry or every gate has finished; continue
   run_turn(prompt(batch)); retry the batch's unanswered entries -- today's theory-wide retry loop (chunks of _BATCH_SIZE, stall counter, raise on give-up; semantic_interpretation.py:774-810) re-scoped to the batch; its give-up message is one of §5.5's task-supplied strings
 await every gate                     -- the gate task group (§5.4), before the session is closed
@@ -314,15 +319,16 @@ direct dependent j:
   `rec_cache` now, a gate-field write with no mint and no re-interpretation.
   Sound because j's text was produced this run from the same source file, so
   it already describes the changed definition; the raised snapshot records
-  that.  No propagation beyond j: if j's own verdict was CHANGED its
-  dependents were handled then; if UNCHANGED, j is a wall.
+  that. This step does not propagate beyond direct dependents. Inside an SCC
+  there is no wall; the closing scan (§5.3.3) settles any remaining stale entries.
 
 Consequences: every entity is interpreted at most once per run (D13 — the LLM
 is asked once; the entity's gate runs again for each accepted correction,
 D11); the queue is plain first-in-first-out in wire order with no ordering
 constraint between
-dependencies and dependents; strongly connected components need no special
-treatment; no entry is ever dropped, so there is no drop bookkeeping.  Cost:
+dependencies and dependents; the queue gives strongly connected components no
+special treatment (the closing scan enrols the members a mint reaches only
+through the cycle); no entry is ever dropped, so there is no drop bookkeeping.  Cost:
 the `answer` tool's array submits several entries at once and independent
 theories run under `schedule_dag` concurrently, so several gates are in flight
 at a time (D12: at most 40 judge sessions).  A sixth case that is not a
@@ -342,12 +348,11 @@ today; the sent-but-unanswered entries lead the next batch, and no recycle
 handler knows the queue exists.  Gates are independent tasks and survive a
 recycle of the interpretation session.
 
-**Termination.**  The loop ends only when the queue is empty, nothing is
-sent-unanswered and every gate has finished: a gate may enrol an entry after
-the queue emptied, so the session is kept open while gates run, and
-`interpret_file` returns only after the gate task group has joined, which is
-what makes every mint of this theory visible to the descendants `schedule_dag`
-starts afterwards.
+**Termination.** The loop ends only when the queue is empty, nothing is
+sent-unanswered, every gate has finished, and the closing scan enrols nothing.
+`interpret_file` returns only after the gate task group has joined and the
+entry-level scan test finds no stale entry. This makes the theory's writes visible
+to the descendants `schedule_dag` starts afterwards.
 
 **5.3.2 Statement refresh.**  For every not-enrolled entry whose statement
 `_statement(e, rec)` -- the wire `prop_str`, or the stored `expr` when the
@@ -356,6 +361,17 @@ wire's is "" (D19, §15.8 item 8) -- differs from the stored `expr`,
 after the loop (today's scan-time refresh moved after the LLM work); on the
 dry path it runs before the early return, so an `expr`-only change is
 refreshed even when the cone quotes zero and both `n == 0` guards short-circuit.
+
+**5.3.3 Closing scan.** With the queue drained and all gates finished, use
+the initial scan's freshness test to find written entries stale under eff\*.
+Raise their snapshots without changing their texts or versions. Then recompute
+freshness with a new evaluator and enrol any remaining stale, not-enrolled
+entries. A raise cannot increase eff\*, and an entry can leave the
+not-enrolled state only once, so there are finitely many rounds that add work.
+Before returning, independently check that no entry is stale. Judge sessions
+have no closing scan. This certifies freshness when the theory is marked. A
+later forced run reaches only its roots and their ancestors: its mints can
+leave finished importers outside that cone stale, which `fsck` reports.
 
 ### 5.4 gate(entity)
 
@@ -672,9 +688,10 @@ the workers' connection closes; each worker's socket is closed by
 record can be corrupted (each write is one transaction); a run that already
 read the pre-mint record can miss the mint, bounded by `schedule_dag`'s
 ancestor-before-descendant order across theories and by §5.3.1's enrolment
-and snapshot raise inside a theory; the one surviving corner — an
-interrupted forced run over a theory already marked in this process — is
-recorded in `doc/invalidation_limitations.md` (§11).
+and snapshot raise and §5.3.3's closing scan inside a theory; the one
+surviving corner — an interrupted forced run over a theory already marked in
+this process — is recorded in `doc/invalidation_limitations.md` (§11), and
+`fsck` reports what it leaves stale.
 
 ### 8.2 ML side
 
@@ -758,6 +775,13 @@ queue loop and the per-entity gate:
 - snapshot raise: B done before A's verdict, A CHANGED ⇒ B's `interpreted_at`
   rises to the new eff\*, B is not re-interpreted, B's own dependents are not
   enrolled through the raise; the next scan finds B fresh;
+- closing scan (§5.3.3; `tests/test_closing_scan.py`, ai-artifacts/CLOSING_SCAN_PLAN.md
+  §5.2): SCC members a mint reaches only through the cycle are enrolled or
+  raised; a first write after a mint leaves no earlier dependent stale; an
+  enrolment that mints starts another round; the raise pass precedes the
+  enrolment pass; judge sessions have no closing scan; a theory the closing
+  scan leaves stale fails instead of returning; `fsck` counts entities stale
+  under eff\* in finished theories;
 - gate decision table (§3) per entity, including forced CHANGED with no judge
   call for a legacy record, the theorem-alike and persistent rows (no judge,
   today's fields); no-verdict ⇒ CHANGED; judge `FatalAgentError` ⇒ CHANGED,
@@ -1172,6 +1196,8 @@ async def _run_agent(make_driver, task):
                 batch = task.next_batch()
                 if not batch:
                     if not task.gates_running:
+                        if task.close():
+                            continue
                         break                                 # §5.3 termination
                     await task.wait_for_progress()
                     continue
@@ -1213,9 +1239,9 @@ entry's `results` is `None` until its answer, the completeness invariant's
 final check in `interpret_file` keeps its shape (every `results` non-None,
 else `FatalAgentError`); its warrant changes with D14: "answered" no longer
 means "durable", and the certificate that licenses `mark_interpreted` is
-"every `results` non-None AND every gate joined without raising", which
-together mean every entry is `_DONE` (its gate wrote it) or `_NOT_ENROLLED`
-(already in the store).  The final check also asserts that state clause, so
+"every `results` non-None AND every gate joined without raising AND no entry
+is stale by the scan criterion". The final check also asserts that every entry
+is `_DONE` (its gate wrote it) or `_NOT_ENROLLED` (already in the store), so
 the certificate is structural rather than remembered.
 
 Recycle: `next_batch` re-sends the still-`_SENT` entries of `task.batch`
@@ -1225,8 +1251,9 @@ of the group, not of the session, so they continue.
 Wait-for-progress correctness: a gate that enrols or finishes sets the event;
 `wait_for_progress` clears it after waking; a set that happens between
 `next_batch` and `wait` is not lost (the event stays set until cleared).
-The loop can only exit with `gates_running == 0` and an empty queue, so no
-enrolment is ever left unsent.
+The loop can only exit with `gates_running == 0`, an empty queue and a
+closing scan (§5.3.3) that enrolled nothing, so no enrolment is ever left
+unsent.
 
 ### 15.5 The gate coroutine
 
@@ -1683,6 +1710,8 @@ is the shared accumulator.
   `permission_mode="dontAsk"`; the dry-path statement refresh (a theory whose
   only difference is `prop_str` quotes 0 and still ends with `expr`
   refreshed and the vector invalidated).
+- `tests/test_closing_scan.py` (§5.3.3): the closing-scan bullet of §10, on
+  the deterministic live-run doubles of `tests/live_run.py`.
 Each edit lands in the same commit as the step that breaks the old
 assertion, so the suite is never red for an unwritten reason.
 

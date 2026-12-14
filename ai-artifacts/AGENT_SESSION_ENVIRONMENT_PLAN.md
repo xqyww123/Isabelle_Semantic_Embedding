@@ -3,9 +3,9 @@
 Status: plan rev 3, implemented. Rev 1 was reviewed (acceptable after fixes); rev 2, with the
 owner's decisions on that review, was re-reviewed (acceptable after fixes, no further plan
 round); rev 3 carries the owner's decision on the re-review (§1) and every fix of both.
-Code state: §3 and §4 are implemented and committed with this plan; §5 steps 1-2 are done
-(local probes, suite, code review); steps 3-6 (deploy, restart, transcript check, the gate
-figures) are not.
+Code state: §3 and §4 are implemented and committed with this plan (91c72d1); §5 steps 1-4
+are done (local probes, suite, code review, deploy to cslh19, restart, transcript check);
+steps 5-6 (the gate figures of the runs on the deployed commit) are not.
 
 ## 1. Owner's decisions (verbatim)
 

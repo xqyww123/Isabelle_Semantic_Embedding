@@ -294,8 +294,11 @@ typeclass / locale，经 `verdict` 工具报告，没有 verdict 时补问一轮
 ML 侧中断时 `schedule_dag` 取消任务而不等它们结束，各 worker 连接各自关闭，
 Python 侧对被取消的 handler 保留 3 秒宽限，其间它的 gate 写入仍可能 mint。下一个
 run 若已读到 mint 前的记录，就会错过这次 mint。theory 之间靠 `schedule_dag` 的
-祖先先于后代、theory 之内靠计划 §5.3.1 的入队与 snapshot raise 兜底，唯一残留的
-角落是：被中断的 force run 作用于本进程内已 mark 的 theory。记录本身不会损坏
+祖先先于后代；theory 之内靠计划 §5.3.1 的入队和 snapshot raise，以及 §5.3.3
+的 closing scan。唯一残留的角落是：被中断的强制 run 作用于本进程内已 mark 的
+theory；它留下的过期记录由 `fsck` 报出。强制重跑只处理 roots 及其祖先；即使正常结束，在不变的 theory
+hash 下 mint 也可能使范围外已经完成的 importers 留下过期记录。发布前用 `fsck`
+检查构建库；强制重跑构建库时使用完整的发布 roots。记录本身不会因中断损坏
 （每次写入是一个事务）。
 
 ---
