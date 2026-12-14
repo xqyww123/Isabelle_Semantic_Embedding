@@ -72,14 +72,20 @@ ML \<open>
   val _ = \<^assert> (member (op =) names \<^unchecked_name>\<open>Semantic_Store.declaring_commands\<close>)
   val _ = \<^assert> (member (op =) names \<^unchecked_name>\<open>pide_state.command_at_position\<close>)
   val _ = \<^assert> (not (member (op =) names \<^unchecked_name>\<open>Context.entries_of_names\<close>))
-  (* the retrieval closure carries declaring_commands too (AoA, PlainAgent, query_knn) *)
+  val _ = \<^assert> (not (member (op =) names \<^unchecked_name>\<open>pide_state.declaring_command_at_position\<close>))
+  (* the retrieval closure carries declaring_commands too (AoA, PlainAgent, query_knn), and
+     pide_state.declaring_command_at_position, by which their retrieval renders the
+     definition at a retrieved entity's position *)
   val closure_names =
     map #name (Semantic_Store.make_entity_callbacks (Context.Proof \<^context>) (K true)
       (Context_Callbacks.static_context_unpacker (Context.Proof \<^context>)))
   val _ = \<^assert> (member (op =) closure_names \<^unchecked_name>\<open>Semantic_Store.declaring_commands\<close>)
-  (* no context-free global may answer it: pide_state.command_at_position is per call *)
+  val _ = \<^assert> (member (op =) closure_names \<^unchecked_name>\<open>pide_state.declaring_command_at_position\<close>)
+  (* no context-free global may answer them: both command lookups are per call *)
   val _ = \<^assert> (is_none (Remote_Procedure_Calling.get_global_callback
             \<^unchecked_name>\<open>pide_state.command_at_position\<close>))
+  val _ = \<^assert> (is_none (Remote_Procedure_Calling.get_global_callback
+            \<^unchecked_name>\<open>pide_state.declaring_command_at_position\<close>))
 \<close>
 
 end

@@ -6,7 +6,9 @@ the live PIDE node holding the file when there is one (a node PIDE parsed: a
 heap theory file an editor merely opens is not one, so its session DB answers
 it), else from the session export databases.  `pide_state.command_at_position`
 is a per-call callback: it needs a hosting ML command that installed
-`PIDE_State.make_command_at_position_callback` (interpret_file does).
+`PIDE_State.make_command_at_position_callback` (interpret_file does); so is
+`pide_state.declaring_command_at_position`, which the retrieval closure
+(`Semantic_Store.make_entity_callbacks`) installs.
 """
 
 import os
@@ -48,6 +50,24 @@ async def goto_definition(
     return None
 
 
+async def _command_callback(
+    name: str,
+    pos: IsabellePosition,
+    connection: Optional[Connection],
+) -> Optional[tuple[str, int, int]]:
+    """The (source, start_offset, end_offset) callback `name` answers at `pos`."""
+    if connection is None:
+        return None
+    try:
+        result = await connection.callback(name, (pos.file, pos.raw_offset))
+        if result is not None:
+            source, start_offset, end_offset = result
+            return (source, start_offset, end_offset)
+    except Exception:
+        pass
+    return None
+
+
 async def command_at_position(
     pos: IsabellePosition,
     connection: Optional[Connection] = None,
@@ -62,17 +82,24 @@ async def command_at_position(
     `PIDE_State.make_command_at_position_callback` with; None when no hosting
     command installed it.
     """
-    if connection is None:
-        return None
-    try:
-        result = await connection.callback(
-            "pide_state.command_at_position", (pos.file, pos.raw_offset))
-        if result is not None:
-            source, start_offset, end_offset = result
-            return (source, start_offset, end_offset)
-    except Exception:
-        pass
-    return None
+    return await _command_callback(
+        "pide_state.command_at_position", pos, connection)
+
+
+async def declaring_command_at_position(
+    pos: IsabellePosition,
+    connection: Optional[Connection] = None,
+) -> Optional[tuple[str, int, int]]:
+    """Given an entity's position, return the source code of its declaring command.
+
+    As `command_at_position`, except that a command concluding a proof (`by`,
+    `qed`, `done`, ...) gives the goal command it concludes, with that
+    command's own source and offsets.  Needs a hosting command that carries the
+    retrieval closure (`Semantic_Store.make_entity_callbacks`, which installs
+    `PIDE_State.make_declaring_command_at_position_callback`); None otherwise.
+    """
+    return await _command_callback(
+        "pide_state.declaring_command_at_position", pos, connection)
 
 
 async def hover_message(

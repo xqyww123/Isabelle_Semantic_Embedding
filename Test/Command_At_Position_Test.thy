@@ -35,7 +35,42 @@ definition cap_before :: bool where \<open>cap_before = True\<close>
 
 cap_fixture_cmd cap_arg
 
+text \<open>Declaring commands (D): concluding commands nested in a structured proof, and an inner
+  one in a proof ended by \<open>oops\<close>, where Thy_Element pairs nothing.\<close>
+
+lemma cap_outer: \<open>Cmd_Test_A\<close>
+proof -
+  have cap_inner: \<open>Cmd_Test_A = True\<close>
+    by (simp add: Cmd_Test_A_def)
+  show \<open>Cmd_Test_A\<close>
+  proof -
+    from cap_inner show ?thesis by simp
+  qed
+qed
+
+lemma cap_oops: \<open>Cmd_Test_A\<close>
+proof -
+  have cap_oops_inner: \<open>Cmd_Test_A = True\<close> by (simp add: Cmd_Test_A_def)
+  oops
+
 section \<open>Tests\<close>
+
+ML \<open>
+(* 1-based symbol offset in `txt` of the last of `needles`, each searched after the one
+   before *)
+fun offset_in txt needles =
+  let
+    fun seek rest needle =
+      let val (_, found) = Substring.position needle rest
+      in if Substring.isEmpty found then error ("no " ^ quote needle) else found end
+    fun last rest [needle] = seek rest needle
+      | last rest (needle :: more) = last (Substring.triml (size needle) (seek rest needle)) more
+      | last _ [] = error "no needles"
+    val (_, i, _) = Substring.base (last (Substring.full txt) needles)
+  in length (Symbol.explode (String.substring (txt, 0, i))) + 1 end
+  (* length, not Symbol.length: a position offset counts every symbol, and
+     Symbol.length skips some (List.thy's \<^marker> etc.) *)
+\<close>
 
 ML \<open>
 let
@@ -152,10 +187,9 @@ let
      resolves keywords from its own header (imports Main); the disk fallback
      reads this absent file -> [] (with a warning) -> NONE. *)
   val dump_file = "/nonexistent/Synthetic_Dump.thy"
-  fun off_of needle =  (* 1-based symbol offset of needle in dump_src (ASCII) *)
-    Substring.size (#1 (Substring.position needle (Substring.full dump_src))) + 1
   (* (a) hit inside the 2nd command *)
-  val hit = PIDE_State.recut_dump_source context dump_file dump_src 1 (off_of "synth_beta = False")
+  val hit =
+    PIDE_State.recut_dump_source context dump_file dump_src 1 (offset_in dump_src ["synth_beta = False"])
   val _ = @{assert} (is_some hit)
   val (hit_src, _, _) = the hit
   val _ = @{assert} (String.isSubstring "synth_beta" hit_src)
@@ -183,11 +217,10 @@ let
 
   (* ---- Test 13: the batch form agrees with the singleton form, keeps the
      argument order, and answers a Position.none slot and a .ML slot NONE in
-     place, leaving their neighbours alone.  build_entries resolves a whole
-     theory's command sources through commands_at_positions and sends
-     Position.none for every entry whose expr it computes itself, so those slots
-     must come back NONE without disturbing the others; the .ML slot puts a
-     second file into the per-call cut table. *)
+     place, leaving their neighbours alone.  commands_at_positions is the literal
+     batch both lookups share (gen_commands_at_positions); build_entries goes
+     through the declaring batch, whose Position.none and .ML slots D9 checks.  The
+     .ML slot puts a second file into the per-call cut table. *)
   val batch_in = [pos_A, Position.none, pos_lemma, ml_pos, pos_B, Position.none]
   val batch_out = PIDE_State.commands_at_positions context batch_in
   val _ = @{assert} (batch_out = map (PIDE_State.command_at_position context) batch_in)
@@ -197,10 +230,11 @@ let
 
   (* ---- Test 14: build_entries, one entry per kind ----
      The kinds whose expr is their declaring command's source (type, class,
-     locale, theorem collection, method) get exactly the singleton lookup's
-     source; the kinds whose expr is computed (a constant's type, a theorem's
-     statement) get that and never a command source.  A slot mix-up between the
-     two groups, or a kind dropped from the source-carrying group, shows here. *)
+     locale, theorem collection, method) get exactly the declaring lookup's
+     source (the one build_entries runs); the kinds whose expr is computed (a
+     constant's type, a theorem's statement) get that and never a command source.
+     A slot mix-up between the two groups, or a kind dropped from the
+     source-carrying group, shows here. *)
   val ctx = Context.Proof \<^context>
   val thy = \<^theory>
   val q = Long_Name.qualify "Command_At_Position_Test"
@@ -220,7 +254,8 @@ let
   val (entries, _) = Semantic_Store.build_entries ctx raw
   val [e_const, e_type, e_thm, e_class, e_loc, e_coll, e_meth] = map #3 entries
   fun source_of (_, _, pos, _) =
-    Semantic_Store.strip_trailing_begin (#1 (the (PIDE_State.command_at_position context pos)))
+    Semantic_Store.strip_trailing_begin
+      (#1 (the (PIDE_State.declaring_command_at_position context pos)))
   val _ = @{assert} (e_const = "bool")
   val _ = @{assert} (String.isSubstring "Cmd_Test_A" e_thm andalso not (String.isSubstring "lemma" e_thm))
   val _ = @{assert} (e_type = source_of (nth raw 1) andalso String.isSubstring "type_synonym cmd_test_syn" e_type)
@@ -257,14 +292,7 @@ local
   val pos_before = Name_Space.the_entry_pos const_space \<^const_name>\<open>cap_before\<close>
   val this_file = the (Position.file_of pos_before)
   val text = File.read (Path.explode this_file)
-  (* 1-based symbol offset of the first occurrence of `needle` in `txt` *)
-  fun offset_in txt needle =
-    let val (prefix, rest) = Substring.position needle (Substring.full txt)
-    in if Substring.isEmpty rest then error ("no " ^ quote needle)
-       else length (Symbol.explode (Substring.string prefix)) + 1 end
-       (* length, not Symbol.length: a position offset counts every symbol, and
-          Symbol.length skips some (List.thy's \<^marker> etc.) *)
-  val pos_use = Position.make0 0 (offset_in text "cap_fixture_cmd cap_arg") 0 "" this_file ""
+  val pos_use = Position.make0 0 (offset_in text ["cap_fixture_cmd cap_arg"]) 0 "" this_file ""
   fun src (SOME (s, _, _)) = SOME s | src NONE = NONE
 
   (* T1: the seeing context cuts exactly; Pure, which does not see the fixture, does not *)
@@ -300,7 +328,7 @@ local
   (* inside its ML command: the state after it, before `end` (which has no context) *)
   val replayed =
     PIDE_State.context_at_position {re_eval_cache = true} seeing fixture_file
-      (offset_in (File.read (Path.explode fixture_file)) \<^unchecked_name>\<open>Outer_Syntax.command\<close>)
+      (offset_in (File.read (Path.explode fixture_file)) [\<^unchecked_name>\<open>Outer_Syntax.command\<close>])
   val _ = check "tests-3 the fixture replays, its keyword in scope"
     (case replayed of
       SOME c => Keyword.is_command (Thy_Header.get_keywords (Context.theory_of c)) "cap_fixture_cmd"
@@ -364,7 +392,7 @@ local
         val file = Path.append dir (Path.basic \<^unchecked_name>\<open>CAP_Path_Import.thy\<close>)
         val _ = File.write file path_text
         val pos =
-          Position.make0 0 (offset_in path_text "cap_fixture_cmd cap_arg") 0 ""
+          Position.make0 0 (offset_in path_text ["cap_fixture_cmd cap_arg"]) 0 ""
             (File.platform_path file) ""
         val at = PIDE_State.command_at_position seeing pos
       in
@@ -388,7 +416,7 @@ local
     (raw_cap (expand "~~/src/HOL/Nat.thy") 500 = ("text \<open>Type definition\<close>", (480, 502)))
   val list_file = expand "~~/src/HOL/List.thy"
   val list_syms = Symbol.explode (File.read (Path.explode list_file))
-  val rotate_at = offset_in (File.read (Path.explode list_file)) "definition rotate"
+  val rotate_at = offset_in (File.read (Path.explode list_file)) ["definition rotate"]
   val _ =
     (case raw_cap list_file (rotate_at + 3) of
       (s, (b, e)) =>
@@ -400,7 +428,7 @@ local
   val rpc_file = Theory_Structure.get_theory_file_path \<^theory>\<open>Remote_Procedure_Calling\<close>
   val rpc_text = File.read (Path.explode rpc_file)
   val rpc_at =
-    offset_in rpc_text "ML_file" + size "ML_file" + 2
+    offset_in rpc_text ["ML_file"] + size "ML_file" + 2
   val _ =
     (case raw_cap rpc_file rpc_at of
       (s, (b, e)) =>
@@ -419,7 +447,7 @@ in
       val _ = Isabelle_System.make_directory d
       val probe = Path.append d (Path.basic \<^unchecked_name>\<open>Lifting.thy\<close>)
       val _ = File.write probe probe_text
-      val o' = offset_in probe_text "lifting_probe ::"
+      val o' = offset_in probe_text ["lifting_probe ::"]
       val probe_file = File.platform_path probe
       val (heap_src, (heap_s, _)) = raw_cap lifting o'
       val _ = check "T6(ii)-a self-check: HOL Lifting answers there" (heap_src <> "" andalso heap_s > 1)
@@ -495,6 +523,167 @@ in
   \<^assert> (is_none (found pure base));
   \<^assert> (is_none (found context \<^theory>));
   \<^assert> (found pure \<^theory>\<open>Semantic_Embedding\<close> = SOME (Context.theory_long_name \<^theory>\<open>Semantic_Embedding\<close>))
+end
+\<close>
+
+ML \<open>
+(* D: the declaring command.  A command concluding a proof gives the goal command it
+   concludes (the outermost one the lemma, an inner one its own have / show), with that
+   command's own source and span; every other command, and any in a proof ended by oops,
+   is answered as the literal lookup answers it, which itself is unchanged.  The literal
+   answer comes from the cut of the file on disk in a batch build, from the live node under
+   an editor, and for HOL's facts from the export DB (D7, D8); it is paired in the cut of
+   the file on disk. *)
+local
+  fun check msg b = if b then () else error ("Command_At_Position_Test (declaring): " ^ msg)
+  val context = Context.Proof \<^context>
+  val fact_pos = Name_Space.the_entry_pos (Facts.space_of (Proof_Context.facts_of \<^context>))
+  val pos_outer = fact_pos \<^unchecked_name>\<open>Command_At_Position_Test.cap_outer\<close>
+  (* absolutized: under an editor the entry position is a command id *)
+  val this_file =
+    the (Position.file_of
+      (singleton (PIDE_State.absolutize_id_based_pos {write_to_temp_file = false}) pos_outer))
+  val text = File.read (Path.explode this_file)
+  (* the position of the last needle, each needle searched after the one before *)
+  fun at needles = Position.make0 0 (offset_in text needles) 0 "" this_file ""
+  val literal = PIDE_State.command_at_position context
+  val declaring = PIDE_State.declaring_command_at_position context
+  fun src r = Option.map #1 r
+  fun gives msg pos goal =
+    check (msg ^ ": " ^ \<^make_string> (declaring pos))
+      (is_some (literal goal) andalso declaring pos = literal goal)
+
+  val lemma_outer = at ["lemma cap_outer"]
+  val have_inner = at ["lemma cap_outer", "have cap_inner"]
+  val by_inner = at ["lemma cap_outer", "have cap_inner", "by"]
+  val show_nested = at ["lemma cap_outer", "show"]
+  val show_thesis = at ["lemma cap_outer", "from cap_inner ", "show"]
+  val by_nested = at ["lemma cap_outer", "from cap_inner ", "show", "by"]
+  val qed_nested = at ["lemma cap_outer", "from cap_inner ", "qed"]
+  val qed_outer = at ["lemma cap_outer", "from cap_inner ", "qed", "qed"]
+  val by_oops = at ["lemma cap_oops", "have cap_oops_inner", "by"]
+  val oops = at ["lemma cap_oops", "Cmd_Test_A_def)", "oops"]
+
+  (* D1-D4: a concluding command gives the goal command it concludes, and only its text *)
+  val _ = gives "D1 an inner by gives its have" by_inner have_inner
+  val _ = check "D1 the have's own text"
+    (case src (literal have_inner) of
+      SOME s => String.isPrefix "have cap_inner" s andalso not (String.isSubstring "by" s)
+    | NONE => false)
+  val _ = gives "D2 a nested by gives its show" by_nested show_thesis
+  val _ = gives "D3 a nested qed gives its show" qed_nested show_nested
+  val _ = gives "D4 the final qed gives the lemma" qed_outer lemma_outer
+  val _ = check "D4 the lemma's own text"
+    (src (declaring qed_outer) = SOME "lemma cap_outer: \<open>Cmd_Test_A\<close>")
+  (* D5: other commands, and any in a proof ended by oops, as the literal lookup answers *)
+  val _ =
+    [lemma_outer, pos_outer, have_inner, show_nested, show_thesis, by_oops, oops]
+    |> List.app (fn pos =>
+      check ("D5 unchanged: " ^ \<^make_string> (literal pos))
+        (is_some (literal pos) andalso declaring pos = literal pos))
+  val _ = check "D5 oops pairs nothing: its inner by stays"
+    (case src (declaring by_oops) of SOME s => String.isPrefix "by (simp" s | NONE => false)
+  val _ = check "D5 oops stays" (src (declaring oops) = SOME "oops")
+  (* D6: the literal lookup is unchanged at a concluding command *)
+  val _ = check "D6 literal inner by"
+    (case src (literal by_inner) of SOME s => String.isPrefix "by (simp" s | NONE => false)
+  val _ = check "D6 literal qeds" (src (literal qed_nested) = SOME "qed" andalso
+    src (literal qed_outer) = SOME "qed")
+
+  (* D7: facts noted in a goal's after_qed sit at its concluding command: answered by the
+     export DB, paired in the cut of Product_Type.thy on disk *)
+  val bool_expand = fact_pos \<^unchecked_name>\<open>Product_Type.bool.expand\<close>
+  val prod_expand = fact_pos \<^unchecked_name>\<open>Product_Type.prod.expand\<close>
+  val bool_goal = "free_constructors (discs_sels) case_bool for True | False"
+  val prod_goal = "free_constructors case_prod for Pair fst snd"
+  val _ = check ("D7 premise: bool.expand is literally at " ^ \<^make_string> (literal bool_expand))
+    (src (literal bool_expand) = SOME "by auto")
+  val _ = check ("D7 premise: prod.expand is literally at " ^ \<^make_string> (literal prod_expand))
+    (src (literal prod_expand) = SOME "qed")
+  val _ = check ("D7 bool.expand: " ^ \<^make_string> (declaring bool_expand))
+    (src (declaring bool_expand) = SOME bool_goal)
+  val _ = check ("D7 prod.expand, after a long structured proof: " ^
+      \<^make_string> (declaring prod_expand))
+    (src (declaring prod_expand) = SOME prod_goal)
+
+  (* D8: Semantic_Store.declaring_commands takes the declaring lookup *)
+  val _ =
+    (case Semantic_Store.declaring_commands context
+        [(Universal_Key.TheoremK, \<^unchecked_name>\<open>Product_Type.bool.expand\<close>),
+         (Universal_Key.TheoremK, \<^unchecked_name>\<open>Product_Type.prod.expand\<close>)] of
+      [SOME (b, f, _), SOME (p, _, _)] =>
+        check ("D8 declaring_commands: " ^ \<^make_string> (b, f, p))
+          (b = bool_goal andalso p = prod_goal andalso
+           String.isSuffix "/src/HOL/Product_Type.thy" f)
+    | r => check ("D8 shape: " ^ \<^make_string> r) false)
+
+  (* D9: the batch form agrees with the singleton form, NONE slots in place *)
+  val ml_pos =
+    Position.make0 0 100 0 "" (File.platform_path (Path.explode "~~/src/Pure/General/position.ML")) ""
+  val batch_in = [by_inner, Position.none, qed_outer, bool_expand, ml_pos, oops]
+  val batch_out = PIDE_State.declaring_commands_at_positions context batch_in
+  val _ = check "D9 batch = map singleton" (batch_out = map declaring batch_in)
+  val _ = check "D9 slots" (map is_some batch_out = [true, false, true, true, false, true])
+
+  (* D10: a file no live node or export DB answers: the pairing of its cut on disk *)
+  val _ =
+    Isabelle_System.with_tmp_dir "cap_declaring" (fn dir =>
+      let
+        val tmp_text =
+          "theory CAP_Declaring\n  imports Main\nbegin\n\nlemma cap_d: \"True\"\nproof -\n" ^
+          "  have cap_dh: \"True\" by simp\n  show ?thesis by simp\nqed\n\nend\n"
+        val file = Path.append dir (Path.basic \<^unchecked_name>\<open>CAP_Declaring.thy\<close>)
+        val _ = File.write file tmp_text
+        fun pos needle =
+          Position.make0 0 (offset_in tmp_text [needle]) 0 "" (File.platform_path file) ""
+      in
+        check "D10 the final qed gives the lemma"
+          (src (declaring (pos "qed")) = SOME "lemma cap_d: \"True\"");
+        check "D10 an inner by gives its have"
+          (src (declaring (pos "by simp\n  show")) = SOME "have cap_dh: \"True\"");
+        check "D10 the literal lookup keeps the qed" (src (literal (pos "qed")) = SOME "qed")
+      end)
+
+  (* D12: what the declaring lookup does with an answer of the literal lookup.  An ordinary
+     one is kept without reading the file; a concluding one is paired only with a
+     concluding command of the same start and source in the file's cut, and kept
+     otherwise. *)
+  val answer_text =
+    "theory CAP_Answer\n  imports Main\nbegin\n\nlemma cap_a: \"True\"\n  by simp\n\nend\n"
+  val reads = Unsynchronized.ref 0
+  val of_answer =
+    PIDE_State.declaring_command_of_answer context "/nonexistent/CAP_Answer.thy"
+      (fn () => (reads := ! reads + 1; answer_text))
+  fun answer needle source =
+    let val s = offset_in answer_text [needle] in (source, s, s + size source) end
+  val lemma_answer = answer "lemma cap_a" "lemma cap_a: \"True\""
+  val _ = check "D12 an ordinary answer is kept, the file not read"
+    (of_answer lemma_answer = lemma_answer andalso ! reads = 0)
+  val _ = check "D12 a concluding answer is paired"
+    (of_answer (answer "by simp" "by simp") = lemma_answer andalso ! reads = 1)
+  val edited = answer "by simp" "by auto"
+  val _ = check "D12 another source at that start is kept" (of_answer edited = edited)
+  val _ = check "D12 no concluding command at that start: kept"
+    (of_answer ("by simp", 3, 10) = ("by simp", 3, 10))
+
+  (* D11: the Python wrapper, through the per-call callback *)
+  val py =
+    cat_lines
+      ["from Isabelle_Semantic_Embedding.hover import declaring_command_at_position",
+       "from Isabelle_RPC_Host.position import IsabellePosition",
+       "c = await declaring_command_at_position(IsabellePosition(0, " ^
+         string_of_int (the (Position.offset_of by_inner)) ^ ", " ^ quote this_file ^
+         "), connection)",
+       "return 'None' if c is None else f'{c[1]}|{c[2]}|{c[0]}'"]
+  val expected =
+    (case declaring by_inner of
+      SOME (s, b, e) => string_of_int b ^ "|" ^ string_of_int e ^ "|" ^ s
+    | NONE => "?")
+  val _ = check "D11 through Python"
+    (Run_Python.run_with [PIDE_State.make_declaring_command_at_position_callback context] py
+      = SOME expected)
+in
+  val _ = writeln "Command_At_Position_Test (declaring): all checks passed"
 end
 \<close>
 

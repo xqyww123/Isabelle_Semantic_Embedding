@@ -231,13 +231,13 @@ signature SEMANTIC_STORE = sig
      * (Universal_Key.universal_key option * Universal_Key.universal_key option * string) option
      * Universal_Key.constituent list * string option) list * Entity_Position.report
 
-  (* The declaring command of each (kind, name), resolved and cut in the one context given:
-     SOME (source without a trailing `begin`, file as a Python receiver opens it, start
-     symbol offset), NONE when the name does not resolve or no command is found.  Each item
-     on its own: one that raises gives NONE and does not end the others.  A name resolves
-     only through an entry of the context's theory or an ancestor, so its file is one the
-     context's tiers hold, and an entity of a PIDE node (a command-id position) is found
-     too. *)
+  (* The declaring command (PIDE_State.declaring_command_at_position) of each (kind, name),
+     resolved and cut in the one context given: SOME (source without a trailing `begin`,
+     file as a Python receiver opens it, start symbol offset), NONE when the name does not
+     resolve or no command is found.  Each item on its own: one that raises gives NONE and
+     does not end the others.  A name resolves only through an entry of the context's
+     theory or an ancestor, so its file is one the context's tiers hold, and an entity of a
+     PIDE node (a command-id position) is found too. *)
   val declaring_commands : Context.generic -> (Universal_Key.entity_kind * string) list ->
     (string * string * int) option list
   (* declaring_commands as the callback "Semantic_Store.declaring_commands", wire
@@ -256,8 +256,9 @@ signature SEMANTIC_STORE = sig
   val make_links_callback : Proof.context -> Remote_Procedure_Calling.callback'
 
   (* The retrieval closure: the eleven entity enumeration callbacks, with infra
-     filters and theorem cache baked in, plus "Semantic_Store.links" and
-     "Semantic_Store.declaring_commands" (the definitions of what was retrieved).  The
+     filters and theorem cache baked in, plus "Semantic_Store.links",
+     "Semantic_Store.declaring_commands" and pide_state.declaring_command_at_position
+     (the definitions of what was retrieved, by name and by position).  The
      predicate keeps proof methods by name, on top of the infra filter.  Build
      them once per call_command: each callback owns the catalog of that request.
      In a query context other than the build-time one, the theorem-like callbacks'
@@ -589,12 +590,13 @@ fun strip_trailing_begin src =
     else src
   end
 
-(* The commands at `positions` in `context`, parallel to the list: SOME (source without a
-   trailing `begin`, the file in RPC form, start).  ONE absolutize round trip; an id it
+(* The declaring commands at the entity `positions` in `context`
+   (PIDE_State.declaring_commands_at_positions), parallel to the list: SOME (source without
+   a trailing `begin`, the file in RPC form, start).  ONE absolutize round trip; an id it
    could not resolve still has no file and is masked as Position.none, which
-   commands_at_positions answers NONE -- otherwise its own absolutize would send the id
-   again. *)
-fun commands_of_positions context positions =
+   declaring_commands_at_positions answers NONE -- otherwise its own absolutize would send
+   the id again. *)
+fun declaring_commands_of_positions context positions =
   let
     val abs = PIDE_State.absolutize_id_based_pos {write_to_temp_file = false} positions
     val masked =
@@ -604,7 +606,7 @@ fun commands_of_positions context positions =
   in
     map2 (fn pos =>
         Option.map (fn (src, start, _) => (strip_trailing_begin src, file_of pos, start)))
-      abs (PIDE_State.commands_at_positions context masked)
+      abs (PIDE_State.declaring_commands_at_positions context masked)
   end
 
 fun declaring_commands context items =
@@ -613,7 +615,7 @@ fun declaring_commands context items =
        (case Option.join (try (Context_Callbacks.entry_of_name context) item) of
          SOME {pos, ...} => pos
        | NONE => Position.none))
-  |> commands_of_positions context
+  |> declaring_commands_of_positions context
 
 (* --- Main orchestration --- *)
 
@@ -718,7 +720,7 @@ fun build_entries (context : Context.generic)
        constant's type, "" for the kinds that store none -- and NONE for the kinds
        whose expr is the source of the command that declared them: types, classes,
        locales, collections, methods.  Those sources come from ONE
-       commands_of_positions call for the whole batch below (shared with
+       declaring_commands_of_positions call for the whole batch below (shared with
        declaring_commands); the same NONE both requests an entry's position there and
        consumes the answer. *)
     fun statement kind thm =
@@ -744,7 +746,7 @@ fun build_entries (context : Context.generic)
     val computed = map (computed_expr o #1) raw
     val exprs =
       map2 (fn NONE => (fn (_, _, pos, _) => pos) | SOME _ => K Position.none) computed raw
-      |> commands_of_positions context
+      |> declaring_commands_of_positions context
       |> map2 (fn SOME e => K e | NONE => (fn SOME (src, _, _) => src | NONE => "")) computed
     (* Extra prompt-only context (never stored as expr).  For a theorem
        collection, show up to 10 current member propositions so the agent can
@@ -1546,7 +1548,8 @@ fun make_entity_callbacks (init_context: Context.generic) (keep_method: string -
       (judged_by (fn fs => not o #is_infra_thm fs)) (rule_cache case_static case_members) ctxt_unpack,
     make_links_callback (Context.proof_of init_context),
     (* for AoA's and PlainAgent's retrieval to render definitions (Isa-Mini retrieval.py) *)
-    make_declaring_commands_callback ctxt_unpack
+    make_declaring_commands_callback ctxt_unpack,
+    PIDE_State.make_declaring_command_at_position_callback init_context
   ] end
 
 (* Python marks an exception message as ALREADY human-readable by prefixing it with

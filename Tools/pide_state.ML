@@ -9,8 +9,10 @@ Access PIDE document state via Scala functions:
   - entity_at_position: return (kind, fully_qualified_name) of entity at a position
   - command_at_position: return source code of the command at a position, in a context
   - commands_at_positions: the same for a whole batch, one round trip for the resolution
-  - make_command_at_position_callback: command_at_position as an RPC callback with a
-    fixed context
+  - declaring_command_at_position, declaring_commands_at_positions: the same, except that
+    a command concluding a proof gives the goal command it concludes
+  - make_command_at_position_callback, make_declaring_command_at_position_callback: the
+    two lookups as RPC callbacks with a fixed context
 The cut of a file on disk needs a context: its keyword table comes from the theories the
 context sees, then from PIDE_Loader's (Build's registry and run-time loads).
 *)
@@ -59,16 +61,32 @@ sig
   val commands_at_positions: Context.generic -> Position.T list ->
     (string * int * int) option list
 
+  (* The declaring command of the entity at a position: the answer of the literal lookup,
+     which, if it concludes a proof (its keyword kind is in Keyword.qed_kinds: by, qed,
+     done, ...), is paired in the cut of the file's text with the goal command it
+     concludes, returned with that command's own source and span, and kept otherwise.  The
+     outermost concluding command gives the theory-level goal, an inner one its own have /
+     obtain / ...; the pairing is Thy_Element.parse_elements, so a proof ended by oops or
+     a malformed one pairs nothing.  The cut is of the file on disk, matched by start and
+     source.  The batch form is parallel to its argument, like commands_at_positions. *)
+  val declaring_command_at_position: Context.generic -> Position.T ->
+    (string * int * int) option
+  val declaring_commands_at_positions: Context.generic -> Position.T list ->
+    (string * int * int) option list
+
   (* command_at_position as the RPC callback pide_state.command_at_position, wire
      (file, offset), cutting under the context it was built with.  Per call, not global:
      its answer depends on a context (see the rule at the global registrations below). *)
   val make_command_at_position_callback: Context.generic -> Remote_Procedure_Calling.callback'
+  (* declaring_command_at_position as pide_state.declaring_command_at_position, likewise;
+     the positions it is given must be of entities seen from its context *)
+  val make_declaring_command_at_position_callback:
+    Context.generic -> Remote_Procedure_Calling.callback'
 
   (* Cut a (possibly WIP) theory file into its command spans (source, start, end),
      1-based file-global symbol offsets, with local Outer_Syntax under the context's
-     keywords.  This backs commands_at_positions for files no live PIDE state or export
-     DB answers for; a file that is not a .thy has no command spans and yields [] without
-     a parse. *)
+     keywords.  This backs both lookups for files no live PIDE state or export DB answers
+     for; a file that is not a .thy has no command spans and yields [] without a parse. *)
   val command_spans_of_file: Context.generic -> string -> (string * int * int) list
 
   (* The re-cut of a whole-file dump (source, start s) into the single command
@@ -77,6 +95,12 @@ sig
      batch build, so it is unit-tested on a synthetic dump. *)
   val recut_dump_source: Context.generic -> string -> string -> int -> int ->
     (string * int * int) option
+
+  (* What the declaring lookup does with an answer (source, start, end) of the literal
+     lookup for `file`, with the file's text from `read` in place of the disk; `read` is
+     called only when the answer concludes a proof.  Exposed for testing. *)
+  val declaring_command_of_answer: Context.generic -> string -> (unit -> string) ->
+    string * int * int -> string * int * int
 
   (* expand_path, then the PLATFORM form: the path a Python receiver can open *)
   val rpc_path: string -> string
@@ -381,8 +405,8 @@ fun command_at_position_pide file_path symbol_offset =
     else SOME (source, start_offset, end_offset)
   end;
 
-(* commands_at_positions, and command_at_position as its singleton case, are
-   defined further below, after theory_of_file, so that they can fall back to
+(* commands_at_positions, declaring_commands_at_positions and their singleton cases
+   are defined further below, after theory_of_file, so that they can fall back to
    cutting the file with local Outer_Syntax. *)
 
 val get_session_databases : unit -> (string * string) list =
@@ -587,57 +611,75 @@ fun keywords_of_wip_file context file_path text =
       end
   end;
 
-(* Cut the command spans of a WIP file.
-   Returns (source, start_sym_off, end_sym_off) for each real Command_Span,
-   where start/end are 1-based file-global symbol offsets.
-   Malformed_Span and Ignored_Span are dropped: a half-typed WIP file produces
+(* The cut of a theory source TEXT, which is `file_path` from symbol `base` on, via local
+   Outer_Syntax: its command spans (source, start_sym_off, end_sym_off), 1-based file-global
+   symbol offsets, and the pairing of each concluding command, by its start, with its source
+   and the span of the goal command it concludes (Thy_Element.parse_elements, nested proofs
+   included).  Malformed_Span and Ignored_Span are dropped: a half-typed WIP file produces
    Malformed_Span frequently, and matching by kind avoids mis-hitting them.
-   NOTE: this differs from the live PIDE path, which builds a Command for every
-   span (Ignored ones too).  An offset landing in inter-command whitespace thus
-   resolves to that Ignored command under live, but yields NONE here (the caller
-   then degrades to a single-line search).  Harmless in practice: query offsets
-   land inside commands and hover/definition never probe whitespace. *)
-(* Cut a theory source TEXT into command spans (source, start_sym_off,
-   end_sym_off) via local Outer_Syntax.  file_path only seeds the lexing Position
-   and, with the context, the keyword resolution. *)
-fun command_spans_of_text context file_path text : (string * int * int) list =
+   NOTE: this differs from the live PIDE path, which builds a Command for every span
+   (Ignored ones too): an offset in inter-command whitespace resolves to that Ignored command
+   under live but yields NONE here (the caller then degrades to a single-line search).
+   Harmless in practice: query offsets land inside commands and hover/definition never probe
+   whitespace.  file_path only seeds the lexing Position and, with the context, the keyword
+   resolution. *)
+type cut =
+  {spans: (string * int * int) list,
+   pairing: (string * (string * int * int)) Inttab.table};
+
+val no_cut : cut = {spans = [], pairing = Inttab.empty};
+
+fun cut_of_text context file_path base text : cut =
   \<^try>\<open>
     let
       val tpos = Position.file (file_label file_path)
       val kws = keywords_of_wip_file context file_path text
       val toks = Token.explode kws tpos text
       val spans = Outer_Syntax.parse_spans (Keyword.command_kind kws) toks
-      fun is_command span =
-        case Command_Span.kind span of Command_Span.Command_Span _ => true | _ => false
       fun span_entry span =
-        let
-          val span_toks = Command_Span.content span
-          val (p1, p2) = Token.range_of span_toks
-          val start_off = the_default 0 (Position.offset_of p1)
-          (* end uses the span's own token range (Command_Span.range); the
-             Python consumer currently keys off start only, so trailing
-             whitespace from Command_Span.command_ranges is not needed here. *)
-          val end_off = the_default 0 (Position.offset_of p2)
-          (* unparse, NOT source_of: source_of yields Isabelle's INTERNAL form, in
-             which each consumed delimiter symbol of a string, alt-string, cartouche
-             or comment is replaced by Symbol_Pos.DEL (U+007F) as position padding.
-             That padding reached the semantic DB as literal U+007F in 238 records
-             (SEMANTIC_SEARCH_SITE_PLAN_DONE.md D11/D12).  unparse re-emits the real
-             delimiters, one symbol per DEL, so the result stays symbol-aligned with
-             the file -- Isabelle_Semantic_Embedding/hover.py relies on that when it
-             adds start_off to an index found inside this string.  Whitespace and
-             comments are themselves tokens of the span content, so concatenation
-             restores the original slice. *)
-          val source =
-            implode (map Token.unparse span_toks)
-        in
-          if start_off > 0 then SOME (source, start_off, end_off) else NONE
-        end
+        (case Command_Span.kind span of
+          Command_Span.Command_Span _ =>
+            let
+              val span_toks = Command_Span.content span
+              val (p1, p2) = Token.range_of span_toks
+              val start_off = the_default 0 (Position.offset_of p1)
+              (* end uses the span's own token range (Command_Span.range); the
+                 Python consumer currently keys off start only, so trailing
+                 whitespace from Command_Span.command_ranges is not needed here. *)
+              val end_off = the_default 0 (Position.offset_of p2)
+              (* unparse, NOT source_of: source_of yields Isabelle's INTERNAL form, in
+                 which each consumed delimiter symbol of a string, alt-string, cartouche
+                 or comment is replaced by Symbol_Pos.DEL (U+007F) as position padding.
+                 That padding reached the semantic DB as literal U+007F in 238 records
+                 (SEMANTIC_SEARCH_SITE_PLAN_DONE.md D11/D12).  unparse re-emits the real
+                 delimiters, one symbol per DEL, so the result stays symbol-aligned with
+                 the file -- Isabelle_Semantic_Embedding/hover.py relies on that when it
+                 adds start_off to an index found inside this string.  Whitespace and
+                 comments are themselves tokens of the span content, so concatenation
+                 restores the original slice. *)
+              val source =
+                implode (map Token.unparse span_toks)
+            in
+              if start_off > 0
+              then SOME (source, base + start_off - 1, base + end_off - 1)
+              else NONE
+            end
+        | _ => NONE)
+      (* parse_elements partitions the spans in order: flat_element gives them back *)
+      val elements =
+        map (Thy_Element.map_element span_entry) (Thy_Element.parse_elements spans)
+      fun pair (Thy_Element.Element (_, NONE)) = I
+        | pair (Thy_Element.Element (goal, SOME (proof, qed))) =
+            fold pair proof #>
+            (case (goal, qed) of
+              (SOME g, SOME (source, s, _)) => Inttab.update (s, (source, g))
+            | _ => I)
     in
-      map_filter (fn span => if is_command span then span_entry span else NONE) spans
+      {spans = map_filter I (maps Thy_Element.flat_element elements),
+       pairing = fold pair elements Inttab.empty}
     end
     catch exn =>
-      (warning ("PIDE_State.command_spans_of_text: " ^ Runtime.exn_message exn); [])
+      (warning ("PIDE_State.cut_of_text: " ^ Runtime.exn_message exn); no_cut)
   \<close>;
 
 (* Only .thy files have Isar command spans.  Entities registered from ML files
@@ -654,23 +696,20 @@ fun is_thy_file file = String.isSuffix ".thy" file;
    say (184k sampled export-DB answers held no dump).  The Scala lookup now skips
    loaded-theory nodes, so this guard should no longer fire; it stays until its removal is
    measured.  Cutting a dump is the disk cut of the file from symbol s on, so the two
-   share one cutter: `text` is `file` from `base` on, and the spans come back in
-   file-global offsets. *)
-fun command_spans_of_text_from context file base text =
-  map (fn (src, s, e) => (src, base + s - 1, base + e - 1))
-    (command_spans_of_text context file text);
-
-fun command_spans_of_file context file_path : (string * int * int) list =
-  if not (is_thy_file file_path) then []
+   share one cutter, cut_of_text. *)
+fun cut_of_file context file_path : cut =
+  if not (is_thy_file file_path) then no_cut
   else
     (* standard_path: file_path arrives from the wire and is a PLATFORM path on Windows.
-       Without it Path.explode raises and the \<^try> below turns that into [] plus a
+       Without it Path.explode raises and the \<^try> below turns that into no cut plus a
        warning naming this function -- so command spans degrade to nothing there, with the
        cause visible only to whoever reads the warnings. *)
-    \<^try>\<open>command_spans_of_text_from context file_path 1
+    \<^try>\<open>cut_of_text context file_path 1
         (File.read (Path.explode (ML_System.standard_path file_path)))
       catch exn =>
-        (warning ("PIDE_State.command_spans_of_file: " ^ Runtime.exn_message exn); [])\<close>;
+        (warning ("PIDE_State.cut_of_file: " ^ Runtime.exn_message exn); no_cut)\<close>;
+
+fun command_spans_of_file context file_path = #spans (cut_of_file context file_path);
 
 fun find_span off = List.find (fn (_, s, e) => off >= s andalso off < e);
 
@@ -684,8 +723,38 @@ fun span_at offset dump_spans disk_spans =
   | NONE => find_span offset (disk_spans ()));
 
 fun recut_dump_source context file source s offset =
-  span_at offset (SOME (command_spans_of_text_from context file s source))
+  span_at offset (SOME (#spans (cut_of_text context file s source)))
     (fn () => command_spans_of_file context file);
+
+(* The declaring command for the command r: the goal command the cut pairs with its
+   concluding command of the same start and source, else r.  An answer from a text other
+   than the cut's pairs nothing, unless the same concluding command sits at that start. *)
+fun declaring_in ({pairing, ...} : cut) (r as (source, s, _)) =
+  (case Inttab.lookup pairing s of
+    SOME (source', goal) => if source = source' then goal else r
+  | NONE => r);
+
+(* Whether the command `source` concludes a proof: the kind of its first command token,
+   the one Outer_Syntax.parse_spans names a span by, is in Keyword.qed_kinds under `kws`,
+   the context's keywords.  These know every concluding keyword of the entity's file,
+   Pure's or one a theory declares (AFP Auto2's @qed), because the entity resolves through
+   the context's theory or an ancestor; the per-call callback assumes the same of the
+   positions it is given.  A false positive only costs a cut. *)
+fun concludes kws source =
+  (case find_first Token.is_command (Token.explode kws Position.none source) of
+    SOME tok => Symset.member Keyword.qed_kinds (Keyword.command_kind kws (Token.content_of tok))
+  | NONE => false);
+
+(* The declaring command for an answer of the literal lookup: through the pairing of
+   `cut ()` if the answer concludes a proof, the cut made only then; else the answer. *)
+fun declaring_of_answer kws cut (answer as (source, _, _)) =
+  if concludes kws source then declaring_in (cut ()) answer else answer;
+
+fun context_keywords context = Thy_Header.get_keywords (Context.theory_of context);
+
+fun declaring_command_of_answer context file read =
+  declaring_of_answer (context_keywords context)
+    (fn () => cut_of_text context file 1 (read ()));
 
 (* What one position still needs after the live-PIDE / export-DB answer: nothing,
    or span_at over the cuts of `file` and of the dump Scala returned, if any. *)
@@ -693,7 +762,8 @@ datatype outcome =
     Settled of (string * int * int) option
   | Needs_Cut of {file: string, dump: (string * int) option, offset: int};
 
-fun commands_at_positions context positions =
+(* The literal answers, each mapped by `refine` with the lazy cut of its file on disk *)
+fun gen_commands_at_positions refine context positions =
   let
     fun outcome (file, offset) =
       if file = "" orelse offset = 0 then Settled NONE
@@ -705,51 +775,62 @@ fun commands_at_positions context positions =
             if s > 1 then Settled (SOME r)
             else Needs_Cut {file = file, dump = SOME (source, s), offset = offset}
         | NONE => Needs_Cut {file = file, dump = NONE, offset = offset})
-    val outcomes =
-      absolutize_id_based_pos {write_to_temp_file = false} positions
-      |> map (outcome o file_offset_of)
+    val file_offsets =
+      absolutize_id_based_pos {write_to_temp_file = false} positions |> map file_offset_of
+    val outcomes = map outcome file_offsets
     (* Every cut this call may need -- per file, the file on disk and each distinct
-       dump -- made at most once, and only when span_at asks for it. *)
+       dump -- made at most once, and only when it is asked for. *)
+    fun add_file file =
+      Symtab.default (file, {disk = Lazy.lazy (fn () => cut_of_file context file), dumps = []})
+    fun add_dump _ NONE = I
+      | add_dump file (SOME (text, base)) =
+          Symtab.map_entry file (fn (cs as {disk, dumps}) =>
+            if AList.defined (op =) dumps text then cs
+            else {disk = disk, dumps =
+              (text, Lazy.lazy (fn () => cut_of_text context file base text)) :: dumps})
     val cuts =
-      fold (fn Settled _ => I
-             | Needs_Cut {file, dump, ...} =>
-                Symtab.map_default
-                  (file,
-                    {disk = Lazy.lazy (fn () => command_spans_of_file context file), dumps = []})
-                  (fn (cs as {disk, dumps}) =>
-                    (case dump of
-                      NONE => cs
-                    | SOME (text, base) =>
-                        if AList.defined (op =) dumps text then cs
-                        else {disk = disk, dumps =
-                          (text, Lazy.lazy (fn () =>
-                            command_spans_of_text_from context file base text)) :: dumps})))
-        outcomes Symtab.empty
-    fun lookup {file, dump, offset} =
-      let val {disk, dumps} = the (Symtab.lookup cuts file) in
-        span_at offset
-          (Option.mapPartial (fn (text, _) => Option.map Lazy.force (AList.lookup (op =) dumps text)) dump)
-          (fn () => Lazy.force disk)
-      end
+      Symtab.empty
+      |> fold (fn (file, _) => file <> "" ? add_file file) file_offsets
+      |> fold (fn Needs_Cut {file, dump, ...} => add_dump file dump | Settled _ => I) outcomes
+    fun disk_cut file = Lazy.force (#disk (the (Symtab.lookup cuts file)))
+    fun dump_spans file (text, _) =
+      AList.lookup (op =) (#dumps (the (Symtab.lookup cuts file))) text
+      |> Option.map (#spans o Lazy.force)
+    fun lookup (Settled r) = r
+      | lookup (Needs_Cut {file, dump, offset}) =
+          span_at offset (Option.mapPartial (dump_spans file) dump)
+            (fn () => #spans (disk_cut file))
   in
-    outcomes |> map (fn Settled r => r | Needs_Cut c => lookup c)
+    map2 (fn (file, _) => Option.map (refine (fn () => disk_cut file)))
+      file_offsets (map lookup outcomes)
   end;
 
-fun command_at_position context = singleton (commands_at_positions context);
+val commands_at_positions = gen_commands_at_positions (K I);
+fun declaring_commands_at_positions context =
+  gen_commands_at_positions (declaring_of_answer (context_keywords context)) context;
 
-fun make_command_at_position_callback context : Remote_Procedure_Calling.callback' =
+fun command_at_position context = singleton (commands_at_positions context);
+fun declaring_command_at_position context = singleton (declaring_commands_at_positions context);
+
+fun gen_command_callback name lookup context : Remote_Procedure_Calling.callback' =
   let open MessagePackBinIO.Pack MessagePackBinIO.Unpack in
     Remote_Procedure_Calling.mk_callback {
-      name = \<^unchecked_name>\<open>pide_state.command_at_position\<close>,
+      name = name,
       on_interrupt = Remote_Procedure_Calling.Reraise,
       arg_schema = unpackPair (unpackString, unpackInt),
       ret_schema = packOption (packTuple3 (packString, packInt, packInt)),
-      function = fn (file, offset) =>
-        command_at_position context (Position.make0 0 offset 0 "" file ""),
+      function = fn (file, offset) => lookup context (Position.make0 0 offset 0 "" file ""),
       (* none, as make_links_callback: cutting a large file takes its time *)
       timeout = NONE
     }
   end;
+
+val make_command_at_position_callback =
+  gen_command_callback \<^unchecked_name>\<open>pide_state.command_at_position\<close>
+    command_at_position;
+val make_declaring_command_at_position_callback =
+  gen_command_callback \<^unchecked_name>\<open>pide_state.declaring_command_at_position\<close>
+    declaring_command_at_position;
 
 
 (* Replay `thy` from its file and its parents: the (offset, state) entries of its commands.
@@ -877,8 +958,9 @@ end;
 
 (* Register RPC callbacks so Python can call the auto functions.  The rule: a callback is
    global only if its answer reads Scala state alone and looks up no theory.  So
-   pide_state.command_at_position, which cuts files under a context's keywords, is per call
-   (PIDE_State.make_command_at_position_callback), installed by whoever has the context. *)
+   pide_state.command_at_position and pide_state.declaring_command_at_position, which cut
+   files under a context's keywords, are per call (PIDE_State.make_command_at_position_callback
+   and make_declaring_command_at_position_callback), installed by whoever has the context. *)
 local open MessagePackBinIO.Pack MessagePackBinIO.Unpack in
 
 val _ = Theory.setup (Context.theory_map (
