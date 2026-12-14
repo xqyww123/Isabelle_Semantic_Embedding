@@ -280,7 +280,7 @@ class _Semantic_DB:
         #   interpretation      -> goal_description (the WHEN-to-use text; this is
         #                          what gets embedded for semantic retrieval)
         #   theory_constituents -> minimal antichain of constituent theories of the
-        #                          patterns' constants (drives availability), same
+        #                          patterns (drives availability), same
         #                          XOR-prefix convention as thm/rule keys
         #   experience          -> the how-to-prove payload (NOT embedded)
         # locale_provenance is always None for experiences.
@@ -1176,7 +1176,9 @@ class _Semantic_DB:
         (archive/plans/DYNAMIC_MEMBER_NAMING_PLAN.md §4 open item 1, approved explicitly
         for migrate_from_collection.py on 2026-08-19); `locale_provenance`
         (ai-artifacts/TEMPLATE_UK_MIGRATION_PLAN.md E6, approved 2026-10-30, for the
-        migration's pointer rewrites and the one-off repair).
+        migration's pointer rewrites and the one-off repair; repair_xor_prefixes's
+        pointer rewrites use it too); `theory_constituents` (2026-12-14, for
+        migrate_class_constituents.py: sort classes became constituents).
 
         BATCHED, not one transaction: a single write transaction rewriting the
         whole store overruns LMDB's dirty-page list and rolls everything back
@@ -1328,9 +1330,65 @@ class _Semantic_DB:
                     xor_mismatches.append((key, expect + key[16:]))
         return _Semantic_DB.Consistency(n_records, experience_keys, legacy_xor, xor_mismatches)
 
+    class Xor_Repair(NamedTuple):
+        """What `repair_xor_prefixes` will write (`plan_xor_repair`)."""
+        moves: dict[bytes, bytes]                    # wrong key -> correct key
+        conflicts: list[bytes]                       # wrong keys whose correct key is taken
+                                                     # (or given to an earlier move)
+        pointers: 'list[tuple[bytes, Provenance]]'   # holder -> provenance naming a new key
+
+    @staticmethod
+    def _live(txn: Any, key: bytes) -> 'bytes | None':
+        """`key`'s record; None when absent or tombstoned."""
+        raw = txn.get(key)
+        return None if raw is None or is_tombstone(raw) else bytes(raw)
+
+    @staticmethod
+    def _lands(txn: Any, good: bytes, val: bytes) -> bool:
+        """`val` may sit at `good`: nothing there (a tombstone is something), or
+        `val` already."""
+        existing = txn.get(good)
+        return existing is None or bytes(existing) == val
+
+    def plan_xor_repair(self,
+                        mismatches: 'Iterable[tuple[bytes, bytes]]') -> 'Xor_Repair':
+        """What `repair_xor_prefixes(mismatches)` will write, read under one
+        transaction and written nowhere: the records that move, the conflicts, and
+        every user-layer `locale_provenance.template_uk` naming a record that moves,
+        rewritten to its new key.  A record vanished since the scan is in neither.
+        A conflict's correct key holds a different record, or this plan already
+        gives it to one: the first in key order wins, whatever order the caller
+        passes."""
+        moves: dict[bytes, bytes] = {}
+        conflicts: list[bytes] = []
+        pointers: list[tuple[bytes, Provenance]] = []
+        claimed: dict[bytes, bytes] = {}            # new key -> the record moving there
+        with self._ensure_env().begin() as txn:
+            for bad, good in sorted(mismatches):
+                val = self._live(txn, bad)
+                if val is None:
+                    continue                      # vanished (or deleted) since the scan
+                held = claimed.get(good)
+                if self._lands(txn, good, val) if held is None else held == val:
+                    moves[bad] = good
+                    claimed[good] = val
+                else:
+                    conflicts.append(bad)
+            if moves:
+                for k, v in txn.cursor():
+                    if len(k) <= 16 or is_tombstone(v):
+                        continue
+                    prov = self._decode(bytes(v)).locale_provenance
+                    if prov is not None and prov.template_uk is not None:
+                        good = moves.get(bytes(prov.template_uk))
+                        if good is not None:
+                            pointers.append((bytes(k), prov._replace(template_uk=good)))
+        return _Semantic_DB.Xor_Repair(moves, conflicts, pointers)
+
     def repair_xor_prefixes(self,
-                            mismatches: 'list[tuple[bytes, bytes]]',
-                            ) -> 'tuple[list[tuple[bytes, bytes]], list[bytes]]':
+                            mismatches: 'Iterable[tuple[bytes, bytes]]',
+                            batch: int = _WRITE_BATCH,
+                            ) -> 'tuple[list[tuple[bytes, bytes]], list[bytes], int]':
         """Re-key records whose XOR prefix disagrees with their constituent list.
 
         The prefix is *derived* (xor_theory_prefix of the constituents), the
@@ -1338,50 +1396,48 @@ class _Semantic_DB:
         moves to the recomputed key.  A record already sitting at the correct key
         with different content is a real conflict: refuse it rather than guess.
 
-        The semantics moves run in one write transaction, so they are atomic.
-        Vectors are moved on a best-effort basis afterwards — they are a cache, and
-        _auto_embed refills whatever is missing.  Callers must rebuild the
-        experience index afterwards: an EXPERIENCE record that moved is still
-        indexed under its old key.
+        Writes `plan_xor_repair`'s plan, everything a move needs before the move,
+        so that a rerun finishes an interrupted run.  First the `template_uk`
+        pointers; then, `batch` keys per write transaction (one transaction over a
+        whole-store re-key overruns LMDB's dirty-page list; see backfill_field),
+        each chunk's vectors are copied to the new keys, its records move, and the
+        old keys' vectors are tombstoned.  The record move is the commit point: a
+        run stopped before it leaves records a rerun moves, one stopped after it a
+        dead vector at a tombstoned key.  A vector copy that fails raises before
+        its chunk moves.  Nothing else may write the store meanwhile; the moves
+        assert it.  Callers must rebuild the experience index afterwards: an
+        EXPERIENCE record that moved is still indexed under its old key.
 
-        Returns (moved, conflicts)."""
+        Returns (moved, conflicts, the number of pointers rewritten)."""
+        from itertools import batched
+        from .semantic_embedding import copy_vectors
+
+        plan = self.plan_xor_repair(mismatches)
+        rewritten, _ = self.backfill_field("locale_provenance", plan.pointers, batch)
+        env = self._ensure_env()
         moved: list[tuple[bytes, bytes]] = []
-        conflicts: list[bytes] = []
-        with self._ensure_env().begin(write=True) as txn:
-            for bad, good in mismatches:
-                val = txn.get(bad)
-                if val is None or is_tombstone(val):
-                    continue                      # vanished (or deleted) since the scan
-                val = bytes(val)
-                existing = txn.get(good)
-                if existing is None:
+        for chunk in batched(plan.moves.items(), batch):
+            copy_vectors(chunk, strict=True)
+            with env.begin(write=True) as txn:
+                for bad, good in chunk:
+                    val = self._live(txn, bad)     # again: the pointers may have changed it
+                    assert val is not None and self._lands(txn, good, val), \
+                        f"{bad.hex()} changed under the repair"
                     txn.put(good, val)
-                elif bytes(existing) != val:
-                    conflicts.append(bad)
-                    continue
-                # TOMBSTONE, not txn.delete (L8: every deletion, re-keying
-                # included, writes b"").  A raw delete would UNMASK a system
-                # copy sitting at the bad key -- the record would then be
-                # visible under both keys, undetectably (fsck scans the user
-                # layer, which looks clean).
-                txn.put(bad, TOMBSTONE)
-                moved.append((bad, good))
-        for env in _iter_vector_store_envs():
-            with env.begin(write=True) as vtxn:
-                for bad, good in moved:
-                    v = vtxn.get(bad)
-                    if v is not None and not is_tombstone(v) and vtxn.get(good) is None:
-                        vtxn.put(good, bytes(v))
-        # The old keys are then TOMBSTONED, not deleted -- the same reason the
-        # records above are: a real deletion would unmask the SYSTEM layer's
-        # vector at the bad key, and under the vector-layer self-sufficiency
-        # invariant nothing behind this would ever notice.  Through the one
-        # helper rather than inline in the loop above, so that no vector store is
-        # written with a bare put(b"") anywhere but there; the cost is a second
-        # transaction per store, and the window between them holds one correct
-        # vector under two keys.
-        invalidate_vectors([bad for bad, _ in moved])
-        return moved, conflicts
+                    # TOMBSTONE, not txn.delete (L8: every deletion, re-keying
+                    # included, writes b"").  A raw delete would UNMASK a system
+                    # copy sitting at the bad key -- the record would then be
+                    # visible under both keys, undetectably (fsck scans the user
+                    # layer, which looks clean).
+                    txn.put(bad, TOMBSTONE)
+            # The old keys' vectors are TOMBSTONED, not deleted, for the same
+            # reason: a real deletion would unmask the SYSTEM layer's vector at the
+            # bad key, and under the vector-layer self-sufficiency invariant nothing
+            # behind this would ever notice.  Through the one helper, so that no
+            # vector store is written with a bare put(b"") anywhere but there.
+            invalidate_vectors([bad for bad, _ in chunk])
+            moved += chunk
+        return moved, plan.conflicts, rewritten
 
     def keys_belonging_to(self, theory_hashes: 'set[bytes]') -> list[bytes]:
         """All semantic-DB keys belonging to the given theories.

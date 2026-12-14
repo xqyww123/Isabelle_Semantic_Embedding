@@ -11,6 +11,7 @@ test_vecarith.py, which CI runs against a --no-deps install.
 from __future__ import annotations
 
 import json
+import pathlib
 import sys
 
 import lmdb
@@ -90,11 +91,82 @@ def thm(hashes: list[bytes], suffix: bytes) -> bytes:
 
 def record(name: str, consts: 'list | None', template: 'bytes | None' = None,
            locale: 'bytes | None' = None, kind: EntityKind = EntityKind.THEOREM,
-           qualifier: 'str | None' = None) -> bytes:
+           qualifier: 'str | None' = None, deps: 'list | None' = None) -> bytes:
     prov = (None if template is None and locale is None
             else S.Provenance(template, locale, qualifier))
     return S.Semantic_DB._encode(S.SemanticRecord(
-        kind, name, "P", "meaning", locale_provenance=prov, theory_constituents=consts))
+        kind, name, "P", "meaning", locale_provenance=prov, theory_constituents=consts,
+        deps=deps))
+
+
+def run_script(main, tmp_path, *args: str) -> dict:
+    """A one-off script's `main`, as from the command line, in a process that has
+    not opened the store (backup_store's precondition); its JSON report.  Refuses
+    unless the store is the test's own: such a script writes for real."""
+    from Isabelle_Semantic_Embedding._paths import semantic_DB_dir
+    assert pathlib.Path(semantic_DB_dir()).resolve().is_relative_to(tmp_path.resolve())
+    reset_singletons()
+    report = tmp_path / "report.json"
+    main([*args, "--report", str(report)])
+    reset_singletons()
+    return json.loads(report.read_text())
+
+
+class Stopped(Exception):
+    """A run stopped mid-write (Ctrl-C, a lost session), as a test raises it."""
+
+
+class StopAtPut:
+    """`env` whose write transactions raise `exc` at the put of `key` and abort, as
+    a stopped process's would."""
+
+    def __init__(self, env, key: bytes, exc: type[BaseException] = Stopped):
+        self._env, self._key, self._exc = env, key, exc
+
+    def begin(self, **kw):
+        return _StopAtPutTxn(self._env.begin(**kw), self._key, self._exc)
+
+    def __getattr__(self, name: str):
+        return getattr(self._env, name)
+
+
+class _StopAtPutTxn:
+    def __init__(self, txn, key: bytes, exc: type[BaseException]):
+        self._txn, self._key, self._exc = txn, key, exc
+
+    def __enter__(self):
+        self._txn.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._txn.__exit__(*exc_info)
+
+    def put(self, key, *args, **kw):
+        if bytes(key) == self._key:
+            raise self._exc(f"stopped at the put of {self._key.hex()}")
+        return self._txn.put(key, *args, **kw)
+
+    def __getattr__(self, name: str):
+        return getattr(self._txn, name)
+
+
+def write_vectors(cache, vectors: dict[bytes, bytes]) -> None:
+    """Put `vectors` into the store `STORE`."""
+    with SE._get_lmdb_env(str(cache / STORE)).begin(write=True) as txn:
+        for k, v in vectors.items():
+            txn.put(k, v)
+
+
+def backup_records(cache, report: dict) -> dict:
+    """Every record of the one backup a script's run took, which its report names."""
+    backups = list(cache.glob("semantics.lmdb.bak-*"))
+    assert len(backups) == 1 and report["backup"] == str(backups[0])
+    env = lmdb.open(str(backups[0]), readonly=True, lock=False)
+    try:
+        with env.begin() as txn:
+            return {bytes(k): bytes(v) for k, v in txn.cursor()}
+    finally:
+        env.close()
 
 
 def state(cache) -> dict:

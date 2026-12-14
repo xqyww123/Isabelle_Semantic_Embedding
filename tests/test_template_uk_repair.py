@@ -9,14 +9,12 @@ import json
 import pathlib
 import sys
 
-import lmdb
 import pytest
 
-import Isabelle_Semantic_Embedding.semantic_embedding as SE
 import Isabelle_Semantic_Embedding.semantics as S
 import layered_db
 from Isabelle_RPC_Host.universal_key import EntityKind
-from layered_db import STORE, cache, mk_system, reset_singletons, state, write_user  # noqa: F401
+from layered_db import cache, mk_system, state, write_user  # noqa: F401
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import repair_template_uk as R  # noqa: E402
@@ -92,18 +90,11 @@ def build(cache) -> None:
         LT_S2: record("T.lt", None, kind=EntityKind.LOCALE),
         HL: record("S1.hl", [t_s1], None, LT_S2),
     })
-    with SE._get_lmdb_env(str(cache / STORE)).begin(write=True) as txn:
-        txn.put(H1, b"\x01\x02" * 64)
+    layered_db.write_vectors(cache, {H1: b"\x01\x02" * 64})
 
 
 def run(tmp_path, *args: str) -> dict:
-    """The script, as from the command line, in a process that has not opened the
-    store (backup_store's precondition); its JSON report."""
-    reset_singletons()
-    report = tmp_path / "report.json"
-    R.main([*args, "--report", str(report)])
-    reset_singletons()
-    return json.loads(report.read_text())
+    return layered_db.run_script(R.main, tmp_path, *args)
 
 
 def provenance(key: bytes) -> 'S.Provenance | None':
@@ -215,12 +206,7 @@ def test_backup_holds_the_store_before_the_run(cache, tmp_path):
     report = run(tmp_path)
     assert report["write"] == {"hit": 6, "missing": 0, "read back differently": 0,
                                "taken by a second plan": 0}
-    backups = list(cache.glob("semantics.lmdb.bak-*"))
-    assert len(backups) == 1 and report["backup"] == str(backups[0])
-    env = lmdb.open(str(backups[0]), readonly=True, lock=False)
-    with env.begin() as txn:
-        assert {bytes(k): bytes(v) for k, v in txn.cursor()} == before
-    env.close()
+    assert layered_db.backup_records(cache, report) == before
 
 
 def test_second_run_takes_nothing(repaired, cache, tmp_path):

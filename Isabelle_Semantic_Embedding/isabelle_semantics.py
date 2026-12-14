@@ -987,9 +987,12 @@ def cmd_fsck(args: argparse.Namespace) -> None:
         repaired = 0
         if c.xor_mismatches:
             print("\n--fix: re-keying records whose XOR prefix disagrees with their constituents...")
-            moved, conflicts = Semantic_DB.repair_xor_prefixes(c.xor_mismatches)
+            moved, conflicts, rewritten = Semantic_DB.repair_xor_prefixes(c.xor_mismatches)
             for bad, good in moved:
                 print(f"  moved {bad.hex()[:24]}… -> {good.hex()[:24]}…")
+            if rewritten:
+                print("  rewrote 1 template_uk pointer to a moved record" if rewritten == 1
+                      else f"  rewrote {rewritten} template_uk pointers, each to a moved record")
             repaired += len(moved)
             for bad in conflicts:
                 print(f"  CONFLICT, left alone: {bad.hex()} — the correct key already holds "

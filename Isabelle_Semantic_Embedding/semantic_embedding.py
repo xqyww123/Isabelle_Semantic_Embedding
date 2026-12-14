@@ -1214,14 +1214,17 @@ def invalidate_vectors_in_store(path: str, keys: 'Sequence[bytes]', *,
         _report_store_problem(_store_problem_message(path, e))
 
 
-def copy_vectors(pairs: 'Sequence[tuple[bytes, bytes]]') -> dict[bytes, list[str]]:
+def copy_vectors(pairs: 'Sequence[tuple[bytes, bytes]]', *,
+                 strict: bool = False) -> dict[bytes, list[str]]:
     """For each (src, dst), copy src's vector to dst in every user vector store
     where src has one (a tombstone is none): the cross-version migration's
     created copies whose document text is unchanged
-    (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.7).  Vectors are a lazy
-    cache, so a store without src's vector leaves dst as it is.  One write
-    transaction per store; write failures are logged, as `invalidate_vectors`'
-    are.  Returns, per dst, the stores (directory names) the copy committed in."""
+    (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.7), and the records
+    `repair_xor_prefixes` moves.  Vectors are a lazy cache, so a store without
+    src's vector leaves dst as it is.  One write transaction per store; write
+    failures are logged, as `invalidate_vectors`' are, or raised when `strict`
+    (a caller that tombstones src next).  Returns, per dst, the stores
+    (directory names) the copy committed in."""
     copied: dict[bytes, list[str]] = {dst: [] for _, dst in pairs}
     if not pairs:
         return copied
@@ -1237,6 +1240,8 @@ def copy_vectors(pairs: 'Sequence[tuple[bytes, bytes]]') -> dict[bytes, list[str
                         txn.put(dst, bytes(v))
                         done.append(dst)
         except (lmdb.Error, OSError) as e:
+            if strict:
+                raise
             _report_store_problem(_store_problem_message(path, e))
             continue
         for dst in done:

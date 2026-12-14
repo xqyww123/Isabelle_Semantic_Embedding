@@ -48,8 +48,9 @@ import zstandard as zstd
 from ._paths import semantic_DB_dir
 from filelock import FileLock, Timeout as _LockTimeout
 
-# The snapshot format.  Bump when the tarball layout or a stored record's shape
-# changes, so an older client refuses a snapshot it would silently misread.
+# The snapshot format.  Bump when the tarball layout, a stored record's shape, or the
+# scheme that computes a record's key changes, so an older client refuses a snapshot
+# it would silently misread.
 #
 # "2": an EXPERIENCE's goal patterns moved out of `expr` (where they were JSON-packed)
 # into the real `goal_patterns` field, 8th in the record tuple.  msgpack tuples are
@@ -59,7 +60,12 @@ from filelock import FileLock, Timeout as _LockTimeout
 # experience (so they all vanish from retrieval), and an _auto_embed that would overwrite
 # the vector with that wrong text.  Silent, and it propagates if that DB is pushed back.
 # The manifest check is the only thing that turns that silent misread into a refusal.
-SCHEMA_VERSION = "2"
+#
+# "3": the declaring theories of the classes in a statement's sorts became constituents
+# of theorem/rule keys (Isabelle_RPC's Universal_Key.compute_constituents), which moved
+# 15.6% of them (migrate_class_constituents.py).  A client on the other scheme computes
+# the other keys and silently misses those records.
+SCHEMA_VERSION = "3"
 VECTOR_FORMAT = "q15"
 
 MANIFEST_NAME = "MANIFEST.json"
