@@ -1577,9 +1577,10 @@ def purge_vectors_without_a_user_record() -> int:
     """The system-upgrade purge (VECTOR_INVALIDATION_PLAN §7).  Returns the count.
 
     THE CASE this exists for: the system DB is replaced -- by a conda upgrade or
-    by ``isabelle-semantics pull`` -- and it ships NO vector store for the active
-    model (the L14 stand-in arrangement).  The user layer is then holding a
-    vector it computed from the OLD system text.  The vector-layer
+    by ``isabelle-semantics pull`` -- and it ships no vector for some of its records:
+    the AFP's, whose vectors are an add-on, or all of them for a model it has no store
+    for (the L14 stand-in arrangement).  The user layer is then holding vectors it
+    computed from the OLD system text.  The vector-layer
     self-sufficiency invariant cannot help and neither can tombstones: a
     legitimate stand-in fill and a stale one are both ordinary positive values,
     and telling them apart needs exactly the record layer §2 decoupled from.
@@ -1612,6 +1613,11 @@ def purge_vectors_without_a_user_record() -> int:
     ``invalidate_vectors``, and it is the one place that may: the predicate is
     per-store (the "skip a vector tombstone" clause reads that store's own
     value), whereas the helper applies one decision to every store at once.
+
+    NOT COVERED, and accepted (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §3.5): a process
+    that still runs on the replaced system DB writes such vectors after the purge, so
+    does a second environment with another data version over the same cache, and pixi runs
+    no link script.  Restarting, and running this again, removes them.
 
     Idempotent: a second run finds nothing left to delete."""
     from .semantic_embedding import user_vector_store_envs
@@ -2055,6 +2061,11 @@ async def update_interpretations(connection: Connection,
 _RERANK_FETCH_MULTIPLIER = 4
 
 
+# Held while a search embeds the vectors it misses (Semantic_Vector_Store._auto_embed).
+# One for the host process, whose event loop serves every connection.
+_auto_embed_lock = asyncio.Lock()
+
+
 class Semantic_Vector_Store(Vector_Store):
 
     class ExtraKey(NamedTuple):
@@ -2155,25 +2166,17 @@ class Semantic_Vector_Store(Vector_Store):
         return reranker_provider(reranker_name)
 
     def _thy_embed_status_raw(self, theory_key: universal_key) -> 'bytes | None':
-        """The embed-status record for a theory, layered: this model's user
-        store first, then its system store.  Embed-status keys are 16-byte
-        theory hashes inside the VECTOR stores; they carry no tombstones
-        (vector-store deletions are real, see Vector_Store.delete)."""
+        """The embed-status record for a theory, from this model's user store:
+        no system store ships one (`snapshot_sync.export`).  Embed-status keys
+        are 16-byte theory hashes inside the VECTOR stores; they carry no
+        tombstones (vector-store deletions are real, see Vector_Store.delete)."""
         with self._env.begin() as txn:
-            raw = txn.get(theory_key)
-        if raw is not None:
-            return bytes(raw)
-        senv = self._system_env
-        if senv is None:
-            return None
-        with senv.begin() as txn:
-            raw = txn.get(theory_key)
-        return bytes(raw) if raw is not None else None
+            return txn.get(theory_key)
 
     def is_thy_embedded(self, theory_key: universal_key,
                         stamp: 'tuple[str, int] | None' = None) -> bool:
         """Check whether a theory's entities are all embedded in this vector
-        store (layered: embedded-in-the-system-layer counts).
+        store.
 
         Mirrors Semantic_DB.is_thy_interpreted (CHECK_OUTDATE_PLAN.md §3.4):
         a persistent key answers via `finished`; a WIP key answers via the
@@ -2203,7 +2206,7 @@ class Semantic_Vector_Store(Vector_Store):
 
     def thy_embed_tokens(self, theory_key: universal_key) -> int | None:
         """Look up the total tokens used to embed a theory. Returns None if not
-        found (layered read, like is_thy_embedded)."""
+        found."""
         raw = self._thy_embed_status_raw(theory_key)
         if not raw:
             return None
@@ -2217,18 +2220,12 @@ class Semantic_Vector_Store(Vector_Store):
         persistent key -> `finished`; WIP key -> the (process id, theory
         serial) pair and NO `finished` field (a legacy one is dropped).  A WIP
         mark without a stamp is ignored -- the stamp may only describe the
-        loaded theory value whose entities were just embedded.
-
-        Read-modify-write: copy-up-then-modify (plan §3.1) -- a system-layer
-        status is continued (its token count accumulates onward), the updated
-        status lands in this model's user store."""
+        loaded theory value whose entities were just embedded."""
         wip = is_WIP(theory_key)
         if wip and stamp is None:
             return
         with self._env.begin(write=True) as txn:
             raw = txn.get(theory_key)
-            if raw is None:
-                raw = self._thy_embed_status_raw(theory_key)   # copy-up (system)
             if raw:
                 data = unpack_thy_status(raw)
             else:
@@ -2297,8 +2294,8 @@ class Semantic_Vector_Store(Vector_Store):
         # ONE read txn for the whole batch (get_many), not one per key: `missing` can be
         # 10^5 long on a library not yet embedded for this model, and we are on the
         # event loop.
-        ready: 'list[tuple[key, SemanticRecord]]' = [
-            (k, rec) for k, rec in zip(missing, Semantic_DB.get_many(missing))
+        ready: 'list[key]' = [
+            k for k, rec in zip(missing, Semantic_DB.get_many(missing))
             if rec is not None and document_text_of(rec) is not None]
         if not ready:                                    # C1: nothing embeddable
             if interpret:
@@ -2320,8 +2317,12 @@ class Semantic_Vector_Store(Vector_Store):
         # query touched, so any mark from here was a false ledger -- worst on
         # the no-op policy-shell paths, which used to mark theories whose
         # entities were never interpreted nor embedded at all.
-        await self.embed_records(ready, force=True)
-        return [k for k, _ in ready]
+        # One at a time: searches that run together (AoA sends the queries of one call at
+        # once) mostly miss the same entities.  The one that waited skips what the other
+        # has stored, and reports every key, so that its search scans again.
+        async with _auto_embed_lock:
+            await self.embed_keys(ready)
+        return ready
 
     async def _experience_hits(self, term_patterns: 'list[str]', ctxt: Any,
                                category: ExperienceCategory,

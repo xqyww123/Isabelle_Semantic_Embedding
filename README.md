@@ -22,13 +22,39 @@ This library is not normally used directly. A typical entry point is [AoA](https
 
 ## 3. Fetching the prebuilt database
 
-The author provides pre-computed semantic interpretations, together with their Qwen3-8B embeddings, covering the libraries of Isabelle2026 and the AFP `afp-2026-10-26`. Download them for immediate use with the following `bash`/`powershell` commands:
+The author provides pre-computed semantic interpretations covering the libraries of Isabelle2026 and the AFP `afp-2026-10-26`, and the Qwen3-8B embeddings of the entities of Isabelle's own libraries. Isabelle-AI installs them as the conda package `isabelle-semantic-data`. Without conda, download them with
 ```bash
-conda activate <YOUR_ENV>
-isabelle-semantics pull      # download the prebuilt database and merge it into the local DB
-isabelle-semantics status    # compare the local database against the prebuilt one
+isabelle-semantics pull      # download or update the prebuilt database
 ```
-Note: an entity is found in the prebuilt database only when its theory comes from a heap (a session built with `isabelle build`, not a theory an editor loads from source) and its theory file, and the file of every theory it imports, is byte-identical to the one the database was built from: the files of Isabelle2026 as released, and for the AFP `afp-2026-10-26` with a local patch, which removes `nitpick` calls from 111 theory files of 28 entries (AnselmGod, AOT, AxiomaticCategoryTheory, Axiom_Free_Ontological_Trinity, Boolos_Curious_Inference_Automated, CondNormReasHOL, Correctness_Algebras, FaithfulPMLinHOL, GewirthPGCProof, GoedelGod, KAT_and_DRA, Lowe_Ontological_Argument, Mereology, MSOinHOL, Multirelations, Multirelations_Heterogeneous, Notes_On_Goedels_Ontological_Argument, PAL, PLM, Regular_Algebras, Relational_Cardinality, Relational_Divisibility, Relational_Paths, SimplifiedOntologicalArgument, Stellar_Quorums, Subset_Boolean_Algebras, Topological_Semantics, Types_Tableaus_and_Goedels_God) and comments out one `instantiation` in Rank_Nullity_Theorem. With an unmodified `afp-2026-10-26`, the theories of those 29 entries and the theories that import them (Gauss_Jordan, Smith_Normal_Form and others) are not found. The conda package `isabelle-afp` 2026.10.26 is exactly this AFP: `conda install -c https://conda.qiyuan.me isabelle-afp` registers its sessions in the environment, and the conda package `isabelle-semantic-data` depends on it (`isabelle-semantics pull` does not install it). Another AFP registered in the same environment makes every command that loads sessions fail with "Duplicate session"; unregister it with `isabelle components -x <that AFP>/thys`.
+In either case `isabelle-semantics status` shows what is installed.
+
+### 3.1 The embeddings of the AFP
+
+The embeddings of the AFP's entities are not included. A search computes those that it needs and does not find, through your embedding API, and keeps them. So the first search in a context that loads AFP theories takes longer: less than a minute for most AFP sessions, about 15 minutes for the largest ones. An update of the prebuilt database deletes the embeddings computed from its texts, so the first search after it takes longer again.
+
+To have them all from the start (about 9 GB to download, 17 GB on disk), install them as well:
+```bash
+conda install -c https://conda.qiyuan.me -c conda-forge isabelle-semantic-data isabelle-semantic-data-vec-afp
+isabelle-semantics pull --afp-vectors     # without conda
+```
+To go back, run `conda remove isabelle-semantic-data-vec-afp`, or without conda delete `system/vec-afp` in the database directory (§6).
+
+`isabelle-semantic-data` up to 2026.12.13.1540 contained the embeddings of the AFP. An update drops them unless `isabelle-semantic-data-vec-afp` is installed with it.
+
+### 3.2 Updating
+
+```bash
+conda update -c https://conda.qiyuan.me -c conda-forge isabelle-semantic-data                                  # without the embeddings of the AFP
+conda update -c https://conda.qiyuan.me -c conda-forge isabelle-semantic-data isabelle-semantic-data-vec-afp   # with them: name both
+isabelle-semantics pull                                                                                        # without conda, either case
+```
+With the embeddings of the AFP installed, some versions of conda update nothing when only one of the two packages is named.
+
+After an update, or after installing `isabelle-semantic-data-vec-afp`, restart Isabelle, and any RPC host or REPL server that you started yourself: a running process keeps using the old database. pixi does not run the packages' link scripts, so there run `isabelle-semantics post-install-system-db` after the update; it deletes the embeddings computed from the old texts. If you moved the database with `SEMANTIC_DB_DIR`, see §6 for how to run these commands.
+
+### 3.3 When an entity is found
+
+An entity is found in the prebuilt database only when its theory comes from a heap (a session built with `isabelle build`, not a theory an editor loads from source) and its theory file, and the file of every theory it imports, is byte-identical to the one the database was built from: the files of Isabelle2026 as released, and for the AFP `afp-2026-10-26` with a local patch, which removes `nitpick` calls from 111 theory files of 28 entries (AnselmGod, AOT, AxiomaticCategoryTheory, Axiom_Free_Ontological_Trinity, Boolos_Curious_Inference_Automated, CondNormReasHOL, Correctness_Algebras, FaithfulPMLinHOL, GewirthPGCProof, GoedelGod, KAT_and_DRA, Lowe_Ontological_Argument, Mereology, MSOinHOL, Multirelations, Multirelations_Heterogeneous, Notes_On_Goedels_Ontological_Argument, PAL, PLM, Regular_Algebras, Relational_Cardinality, Relational_Divisibility, Relational_Paths, SimplifiedOntologicalArgument, Stellar_Quorums, Subset_Boolean_Algebras, Topological_Semantics, Types_Tableaus_and_Goedels_God) and comments out one `instantiation` in Rank_Nullity_Theorem. With an unmodified `afp-2026-10-26`, the theories of those 29 entries and the theories that import them (Gauss_Jordan, Smith_Normal_Form and others) are not found. The conda package `isabelle-afp` 2026.10.26 is exactly this AFP: `conda install -c https://conda.qiyuan.me isabelle-afp` registers its sessions in the environment, and the conda package `isabelle-semantic-data` depends on it (`isabelle-semantics pull` does not install it). Another AFP registered in the same environment makes every command that loads sessions fail with "Duplicate session"; unregister it with `isabelle components -x <that AFP>/thys`.
 
 
 ## 4. Running semantic interpretation on your own theories
@@ -76,7 +102,7 @@ EMBEDDING_MODEL=...
 ```
 The Isabelle options take precedence: an environment variable is consulted only where the corresponding option is unset.
 
-If you self-host an embedding model (e.g. via vLLM or TGI), set `embedding_base_url` to your server's address and `embedding_model` to the model name it serves.
+If you self-host an embedding model (e.g. via vLLM or TGI), set `embedding_base_url` to your server's address and `embedding_model` to the model name it serves. If the server limits the number of texts in one request, also set `max_request_size` (§7.1): searches send up to 2,048 texts at once.
 
 The system guarantees that the query and the stored entities are embedded by the same model. If you change `embedding_model`, all contextual entities will therefore be re-embedded with the new model before the next semantic search — this typically costs little. Changing only `embedding_base_url` while keeping `embedding_model` unchanged triggers no re-embedding.
 
@@ -169,11 +195,7 @@ Isabelle's environment, e.g.:
 isabelle env isabelle-rpc-host 127.0.0.1:27182 /tmp/rpc.log
 ```
 
-**Update checks.** At most once a week, the library probes the prebuilt database with a single HEAD request, and prints a notice when a newer version exists. It never downloads anything on its own — updating is always an explicit isabelle-semantics pull. The check can be turned off by setting
-```bash
-SEMANTIC_EMBEDDING_AUTO_UPDATE=false
-```
-in `$(isabelle getenv -b ISABELLE_HOME_USER)/etc/settings`
+The same holds for the `isabelle-semantics` commands, and for the script that conda runs when it installs the prebuilt database. With `SEMANTIC_DB_DIR` in `etc/settings`, run the commands as `isabelle env isabelle-semantics ...`, and after each conda update of the database run `isabelle env isabelle-semantics post-install-system-db`.
 
 
 ## 7. Technical details

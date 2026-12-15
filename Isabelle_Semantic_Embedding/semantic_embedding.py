@@ -337,6 +337,15 @@ class Embedding_Provider(HTTP_Provider):
         """
         ...
 
+    def _http_error_hint(self, e: BaseException) -> str:
+        if getattr(getattr(e, "response", None), "status_code", None) == 413:
+            from .embedding_config import config_source
+            where = config_source() or "the embedding config file"
+            return ("\n  The request is too large for this endpoint. Set max_request_size, the "
+                    f"number of texts sent in one request (now {self.max_request_size}), for "
+                    f"{self.canonical_model!r} in {where}, then restart Isabelle.")
+        return super()._http_error_hint(e)
+
     async def _embed_batch(self, text: list[str]) -> EmbedResult:
         """Embed a large batch of texts. Defaults to ``_embed``.
 
@@ -407,9 +416,10 @@ class Embedding_Provider(HTTP_Provider):
                     f"Embedding chunk {ci // chunk_size + 1}/{total_chunks} "
                     f"failed after 10 retries") from last_err
             total_tokens += embed_result.total_tokens
-            for (i, t), vec in zip(chunk, embed_result.vectors):
-                cache.set((self._cache_key_prefix, t), vec.tobytes(), expire=expire)
-                results[i] = vec
+            with cache.transact():      # one commit per request, not one per text
+                for (i, t), vec in zip(chunk, embed_result.vectors):
+                    cache.set((self._cache_key_prefix, t), vec.tobytes(), expire=expire)
+                    results[i] = vec
         return EmbedResult(np.stack(results), total_tokens)  # type: ignore
 
     def _normalize(self, result: EmbedResult) -> EmbedResult:
@@ -1282,9 +1292,8 @@ def _try_system_store_env(path: str) -> 'lmdb.Environment | None':
     directory is absent or the store cannot be opened, with ONE warning per
     bad path per process (the §8 discipline — an unopenable system store
     degrades to "the system DB ships no store for this model", never a crash).
-    Every system-vector-store consumer (the L23 resolver, fsck's shadowed
-    count, export's embed-status merge) must come through here rather than
-    calling _get_lmdb_env_readonly bare."""
+    Every reader of a system vector store comes through here rather than calling
+    _get_lmdb_env_readonly bare."""
     if path in _bad_system_stores or not os.path.isdir(path):
         return None
     try:
@@ -1343,10 +1352,12 @@ class Vector_Store(ABC):
         return _get_lmdb_env(self.path)
 
     @property
-    def _system_env(self) -> 'lmdb.Environment | None':
-        """The system layer's store for THIS model (same directory basename
-        under the system DB), or None -- the system DB ships vector stores for
-        zero or more models (plan L14); alignment is store-by-store on name.
+    def _system_envs(self) -> 'list[lmdb.Environment]':
+        """The system layer's stores for THIS model (same directory basename under
+        the system DB): the data package's, and the AFP's vectors of the add-on when it
+        is installed.  They share no key.  Empty when the system DB has neither -- it
+        ships vector stores for zero or more models (plan L14); alignment is
+        store-by-store on name.
 
         An unopenable system store degrades to "the system DB ships no store
         for this model" with ONE warning (the §8 discipline, mirroring
@@ -1355,9 +1366,11 @@ class Vector_Store(ABC):
         from .snapshot_sync import validated_system_db
         sysdb = validated_system_db()
         if sysdb is None:
-            return None
-        return _try_system_store_env(
-            os.path.join(sysdb.path, os.path.basename(self.path)))
+            return []
+        store = os.path.basename(self.path)
+        envs = (_try_system_store_env(os.path.join(directory, store))
+                for directory in (sysdb.path, sysdb.afp_vectors) if directory is not None)
+        return [env for env in envs if env is not None]
 
     def _raw_getter(self, stack: contextlib.ExitStack, *,
                     buffers: bool = False) -> 'Callable[[key], bytes | memoryview | None]':
@@ -1366,7 +1379,7 @@ class Vector_Store(ABC):
         vector stores alone.
 
         The user vector store has three states for any key, and they fully
-        determine the answer.  The system store is consulted only on the third,
+        determine the answer.  The system stores are consulted only on the third,
         and NO record store is consulted at all:
 
             real vector -> serve it
@@ -1387,26 +1400,20 @@ class Vector_Store(ABC):
         ``v if v else None`` rather than ``len(v) == 0``: it is the cheaper form
         (measured +1 to +5 ms per 100k-key gather for the whole closure) and
         ``bool(memoryview(b""))`` is already False, so it reads both the bytes
-        and the buffers case.  The translation happens on EVERY return path
-        INCLUDING the single-layer shortcut below -- the CI export runs
-        single-layer and writes ``if vec is not None``, so an untranslated
-        tombstone would be shipped into the published payload."""
+        and the buffers case.  The translation happens on every user-layer return
+        -- the export writes ``if vec is not None``, so an untranslated tombstone
+        would be shipped into the published payload."""
         utxn = stack.enter_context(self._env.begin(buffers=buffers))
-        senv = self._system_env
-        if senv is None:
-            uget = utxn.get
-
-            def get_user_only(k: key):
-                v = uget(k)
-                return v if v else None
-            return get_user_only
-        svtxn = stack.enter_context(senv.begin(buffers=buffers))
+        stxns = [stack.enter_context(env.begin(buffers=buffers)) for env in self._system_envs]
 
         def get(k: key):
             v = utxn.get(k)
             if v is not None:
                 return v if v else None          # tombstone masks the system vector
-            return svtxn.get(k)
+            for stxn in stxns:
+                if (v := stxn.get(k)) is not None:
+                    return v
+            return None
         return get
 
     def __getitem__(self, k: key) -> np.ndarray | None:

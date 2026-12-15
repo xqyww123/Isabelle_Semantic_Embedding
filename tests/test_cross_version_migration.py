@@ -924,7 +924,8 @@ def test_export_strips_the_build_only_fields(cache, tmp_path):  # noqa: F811
                                                deps=[C1], version=5, ia=6,
                                                consts=[("Tst.T", T1)]))})
     SS.export(str(tmp_path / "out"))
-    env = _lmdb.open(str(tmp_path / "out" / "semantics.lmdb"), readonly=True, lock=False)
+    out = tmp_path / "out" / SS.DATA_PACKAGE
+    env = _lmdb.open(str(out / "semantics.lmdb"), readonly=True, lock=False)
     with env.begin() as txn:
         c = S.Semantic_DB._decode(bytes(txn.get(C1)))
         t = S.Semantic_DB._decode(bytes(txn.get(th)))
@@ -940,26 +941,26 @@ def test_export_strips_the_build_only_fields(cache, tmp_path):  # noqa: F811
 
 def test_the_payload_index_and_the_listing_show_a_moved_experience_once(
         cache, tmp_path, monkeypatch, capsys):  # noqa: F811
-    # The export reads migrated_from before stripping it: the payload's index lists the
-    # copy, not the record it replaces, though both ship.
+    # The payload has the copy, not the record it replaces, which names a superseded hash.
     import lmdb as _lmdb
     import Isabelle_Semantic_Embedding.snapshot_sync as SS
     from Isabelle_Semantic_Embedding import isabelle_semantics as cli
     from layered_db import reset_singletons
     ctx = _exp_world(cache)
     old = _experience([("Pure", P0)], b"e")
-    other = _experience([("Tst.B", B_0)], b"o")
+    other = _experience([("Pure", P1)], b"o")
     ctx.summary(str(cache))
     copy = exp_key([P1], b"e")
     SS.export(str(tmp_path / "out"))
-    env = _lmdb.open(str(tmp_path / "out" / "experience_index.lmdb"), readonly=True, lock=False)
+    out = tmp_path / "out" / SS.DATA_PACKAGE
+    env = _lmdb.open(str(out / "experience_index.lmdb"), readonly=True, lock=False)
     with env.begin() as txn:
         listed = {bytes(k) for _, raw in txn.cursor() for k in msgpack.unpackb(raw)}
     env.close()
     assert listed == {copy, other}
-    env = _lmdb.open(str(tmp_path / "out" / "semantics.lmdb"), readonly=True, lock=False)
+    env = _lmdb.open(str(out / "semantics.lmdb"), readonly=True, lock=False)
     with env.begin() as txn:
-        assert txn.get(old) is not None
+        assert txn.get(old) is None
         assert S.Semantic_DB._decode(bytes(txn.get(copy))).migrated_from is None
     env.close()
 
@@ -971,7 +972,7 @@ def test_the_payload_index_and_the_listing_show_a_moved_experience_once(
         cli.cmd_experiences(Namespace())
         return sorted(r.split()[0] for r in capsys.readouterr().out.splitlines()[1:])
     assert keys_listed() == sorted([copy.hex(), other.hex()])
-    (tmp_path / "out").rename(cache / "system")             # the payload as the system layer
+    out.rename(cache / "system")             # the payload as the system layer
     assert keys_listed() == sorted([copy.hex(), other.hex()])
 
 

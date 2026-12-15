@@ -17,11 +17,12 @@ tombstone removing the key from the result entirely.
 
 import os
 import threading
+from collections import defaultdict
 from collections.abc import Iterator
 
 import lmdb
 import msgpack
-from Isabelle_RPC_Host.theory_hash import open_theory_hash_store
+from Isabelle_RPC_Host.theory_hash import is_persistent, open_theory_hash_store
 
 from .semantics import is_tombstone
 
@@ -130,3 +131,30 @@ def decode_entry(raw: bytes) -> 'tuple[str, int]':
     if isinstance(name, bytes):
         name = name.decode("utf-8")
     return name, int(ts)
+
+
+def load_theory_generations() -> 'dict[str, list[tuple[bytes, int]]]':
+    """theory long name -> [(hash, ts)], PERSISTENT hashes only (WIP garbage
+    belongs to clean_wip, CHECK_OUTDATE_PLAN §10).  ts is the last-seen time the
+    registry keeps per hash (puts overwrite)."""
+    out: 'dict[str, list[tuple[bytes, int]]]' = defaultdict(list)
+    for key, val in iter_items():
+        if is_persistent(key):
+            name, ts = decode_entry(val)
+            out[name].append((key, ts))
+    return out
+
+
+def current_hashes(generations: 'dict[str, list[tuple[bytes, int]]]') -> 'set[bytes]':
+    """The hashes of the newest Isabelle release among `load_theory_generations`'s:
+    for each name its latest one, if that was seen after the previous Pure -- the
+    second newest hash of the name ``Pure``.
+
+    The cut drops the theories that have no hash in the newest release (gone, or
+    not collected), whose latest hash is an older release's.  It works because a
+    theory is recorded together with all its ancestors at one time, so nothing of
+    an older release is seen after that release's Pure
+    (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §2.6, §3.1)."""
+    pures = sorted((ts for _, ts in generations.get("Pure", ())), reverse=True)
+    latest = (max(gens, key=lambda g: g[1]) for gens in generations.values())
+    return {h for h, ts in latest if len(pures) < 2 or ts > pures[1]}

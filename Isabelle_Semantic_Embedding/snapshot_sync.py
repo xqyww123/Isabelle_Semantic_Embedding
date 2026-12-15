@@ -10,12 +10,13 @@ about that artifact:
     manifest passes the compatibility gates;
   * **installation** -- ``install_system_db`` (the ``isabelle-semantics pull``
     engine): resolve the latest package from the conda channel's repodata,
-    download the ``.conda``, extract its payload, validate, and atomically swap
-    it into ``<cache>/system/``.  Manual and explicit: there is NO automatic
+    download the ``.conda`` (and, if asked for, the add-on with the AFP's vectors),
+    extract, validate, and atomically swap the result into ``<cache>/system/``.  Manual and explicit: there is NO automatic
     download anywhere (L19);
   * **export** -- the artifact producer, run by the release (L7): rewrite the
-    input DB into a publishable payload with tombstones dropped, a freshly
-    built system experience index, and a stamped manifest, then run the gates.
+    input DB into the publishable payloads of the two data packages, with tombstones
+    dropped, a freshly built system experience index, and stamped manifests, then run
+    the gates.
 
 One data source, one artifact (L7): Hugging Face holds the dev-synced
 working DB (``manage_data.py update``); the release turns it into the
@@ -72,12 +73,17 @@ VECTOR_FORMAT = "q15"
 
 MANIFEST_NAME = "MANIFEST.json"
 
-# The conda channel that publishes the data package, and the package itself.
-# The payload path inside the package follows the package name (L3), matching
-# the `share/isabelle-semantic-embedding` convention.
+# The conda channel that publishes the data, and its two packages.  The payload path
+# inside the data package follows the package name (L3), matching the
+# `share/isabelle-semantic-embedding` convention.  The add-on holds the vectors of the
+# AFP's records, which the data package leaves to the user's embedding API; it installs
+# one directory INSIDE the data package's, so a system DB is one directory, with or
+# without them (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §3.3).
 CHANNEL_URL = "https://conda.qiyuan.me"
 DATA_PACKAGE = "isabelle-semantic-data"
+AFP_VECTORS_PACKAGE = "isabelle-semantic-data-vec-afp"
 PAYLOAD_PREFIX = "share/isabelle-semantic-data/"
+AFP_VECTORS_DIR = "vec-afp"
 
 
 class SnapshotError(RuntimeError):
@@ -105,9 +111,12 @@ class SystemDB(NamedTuple):
     ``source`` records the delivery channel of the single active system DB
     ("conda" | "pulled") -- display/guard information only; the read facade
     treats both identically.  Location is identity: no conda-meta
-    interrogation for the DB itself."""
+    interrogation for the DB itself.  ``afp_vectors`` is the add-on's directory,
+    None when it is not installed.  Decided here, with the rest: an add-on that
+    appears later may still be being copied."""
     path: str
     source: str
+    afp_vectors: 'str | None'
 
 
 def find_system_db() -> 'SystemDB | None':
@@ -126,7 +135,9 @@ def find_system_db() -> 'SystemDB | None':
         (os.path.join(semantic_DB_dir(), "system"), "pulled"),
     ):
         if os.path.isfile(os.path.join(path, MANIFEST_NAME)):
-            return SystemDB(path, source)
+            afp_vectors = os.path.join(path, AFP_VECTORS_DIR)
+            return SystemDB(path, source,
+                            afp_vectors if os.path.isdir(afp_vectors) else None)
     return None
 
 
@@ -445,6 +456,33 @@ def _check_registry_covers(sem_path: str, registry_path: str) -> None:
             f"theory names no consumer can recover.")
 
 
+def _check_no_afp_vectors(data_dir: str, store_names: 'list[str]') -> None:
+    """Refuse a data payload that holds a vector of one of the AFP's records
+    (`_in_afp`), judged by the written records alone."""
+    from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
+    from .semantics import Semantic_DB
+    sem = lmdb.open(os.path.join(data_dir, "semantics.lmdb"), readonly=True, lock=False)
+    found: 'list[bytes]' = []
+    try:
+        with sem.begin() as txn:
+            afp_theories = {
+                bytes(k[:16]) for k, v in txn.cursor()
+                if len(k) > 16 and not is_xor_prefixed_key(k)
+                and _position_tree(Semantic_DB._decode(v)) == "AFP"}
+            for store in store_names:
+                env = lmdb.open(os.path.join(data_dir, store), readonly=True, lock=False)
+                with env.begin() as vtxn:
+                    found += (k for k in vtxn.cursor().iternext(values=False)
+                              if _in_afp(k, Semantic_DB._decode(txn.get(k)), afp_theories))
+                env.close()
+    finally:
+        sem.close()
+    if found:
+        raise SnapshotError(
+            f"the data payload holds {len(found)} of the AFP's vectors "
+            f"(e.g. {', '.join(k.hex() for k in found[:5])})")
+
+
 def _check_vector_format(store_path: str, model: 'str | None') -> None:
     """Sample the store: every vector must be exactly D*2 bytes (Q1.15 int16).
 
@@ -456,9 +494,7 @@ def _check_vector_format(store_path: str, model: 'str | None') -> None:
     try:
         lengths, sampled = set(), 0
         with env.begin() as txn:
-            for key, val in txn.cursor():
-                if len(bytes(key)) == 16:
-                    continue                       # theory embed-status, not a vector
+            for _, val in txn.cursor():
                 lengths.add(len(bytes(val)))
                 sampled += 1
                 if sampled >= 64:
@@ -513,10 +549,12 @@ class ChannelEntry(NamedTuple):
     size: int
 
 
-def _resolve_latest(channel: str = CHANNEL_URL) -> ChannelEntry:
-    """The newest `isabelle-semantic-data` build on the channel.
+def _resolve_latest(channel: str = CHANNEL_URL, *,
+                    afp_vectors: bool = False) -> 'list[ChannelEntry]':
+    """The newest `isabelle-semantic-data` build on the channel, followed, when
+    `afp_vectors` asks for it, by the newest build of the add-on of that version.
 
-    Reads ``<channel>/noarch/repodata.json`` (the package is noarch); entries
+    Reads ``<channel>/noarch/repodata.json`` once (the packages are noarch); entries
     live under ``packages.conda`` (and legacy ``packages``).  Ordering is
     (version as an int tuple -- L15 guarantees pure numeric segments, matching
     conda's ``VersionOrder`` on such versions -- then ``build_number``)."""
@@ -526,19 +564,16 @@ def _resolve_latest(channel: str = CHANNEL_URL) -> ChannelEntry:
         raise SnapshotError(f"GET {url} -> 404; is {channel} a conda channel?")
     with r:
         data = json.load(r)
-    entries: list[ChannelEntry] = []
+    entries: 'dict[str, list[ChannelEntry]]' = {DATA_PACKAGE: [], AFP_VECTORS_PACKAGE: []}
     for section in ("packages.conda", "packages"):
         for filename, meta in (data.get(section) or {}).items():
-            if meta.get("name") != DATA_PACKAGE:
-                continue
-            entries.append(ChannelEntry(
-                filename=filename,
-                version=str(meta.get("version") or ""),
-                build_number=int(meta.get("build_number") or 0),
-                sha256=str(meta.get("sha256") or ""),
-                size=int(meta.get("size") or 0)))
-    if not entries:
-        raise SnapshotError(f"no {DATA_PACKAGE} package on {channel}")
+            if meta.get("name") in entries:
+                entries[meta["name"]].append(ChannelEntry(
+                    filename=filename,
+                    version=str(meta.get("version") or ""),
+                    build_number=int(meta.get("build_number") or 0),
+                    sha256=str(meta.get("sha256") or ""),
+                    size=int(meta.get("size") or 0)))
 
     def order(e: ChannelEntry):
         try:
@@ -546,11 +581,22 @@ def _resolve_latest(channel: str = CHANNEL_URL) -> ChannelEntry:
         except ValueError:
             # A non-numeric version violates L15; never pick it over a valid one.
             return ((), e.build_number)
-    return max(entries, key=order)
+
+    latest = max(entries[DATA_PACKAGE], key=order, default=None)
+    if latest is None:
+        raise SnapshotError(f"no {DATA_PACKAGE} package on {channel}")
+    if not afp_vectors:
+        return [latest]
+    vectors = max((e for e in entries[AFP_VECTORS_PACKAGE] if e.version == latest.version),
+                  key=order, default=None)
+    if vectors is None:
+        raise SnapshotError(f"no {AFP_VECTORS_PACKAGE} {latest.version} on {channel}")
+    return [latest, vectors]
 
 
 def _extract_conda_payload(conda_path: str, dest: str) -> None:
-    """Extract a `.conda`'s payload subtree into ``dest``.
+    """Extract a `.conda`'s payload subtree into ``dest``; the add-on's members carry
+    ``vec-afp/`` below the same prefix, so both packages unpack into one system DB.
 
     A `.conda` is a ZIP holding ``metadata.json``, an ``info-*.tar.zst``
     (package metadata -- ignored), and a ``pkg-*.tar.zst`` -- the payload tree
@@ -599,9 +645,15 @@ _IN_USE_ERROR = (
     "REPL server) — stop it and retry. The previous system DB is untouched.")
 
 
-def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> None:
+def install_system_db(*, afp_vectors: bool = False, force: bool = False,
+                      channel: str = CHANNEL_URL) -> None:
     """Resolve, download, validate and atomically install the latest
     `isabelle-semantic-data` package into ``<cache>/system/`` (L13).
+
+    With `afp_vectors`, or when the installed copy has them, the add-on of the same
+    version goes into the same new directory, so one swap replaces both and their
+    versions cannot differ.  When only the add-on is missing from a current copy, it is
+    fetched alone and moved in.
 
     Refuses when a conda-managed system DB is active: the pulled copy would be
     shadowed by the conda payload (§2 precedence), so the download could never
@@ -621,13 +673,15 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
     cache = semantic_DB_dir()
     sysdir = os.path.join(cache, "system")
     old_dir = sysdir + ".old"
+    installed_vectors = os.path.join(sysdir, AFP_VECTORS_DIR)
 
     found = find_system_db()
     if found is not None and found.source == "conda":
+        packages = DATA_PACKAGE + (f" {AFP_VECTORS_PACKAGE}" if afp_vectors else "")
         raise SnapshotError(
             f"a conda-managed system DB is installed at\n  {found.path}\n"
             f"and would shadow the pulled copy. Update it with:\n"
-            f"    conda install -c {channel} isabelle-semantic-data")
+            f"    conda install -c {channel} {packages}")
     if os.path.isdir(os.path.join(sys.prefix, "conda-meta")):
         _log("Note: this is a conda-managed environment; installing the "
              "isabelle-semantic-data package is the recommended path. A package "
@@ -644,31 +698,36 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
             if entry.startswith(".system_install_"):
                 shutil.rmtree(os.path.join(cache, entry), ignore_errors=True)
 
+        afp_vectors = afp_vectors or os.path.isdir(installed_vectors)
         _log(f"Resolving the latest isabelle-semantic-data from {channel} ...")
-        latest = _resolve_latest(channel)
-        if not force and _installed_snapshot(sysdir) == (latest.version,
-                                                         latest.build_number):
-            _log(f"Already current: installed snapshot {latest.version} "
-                 f"matches the channel.")
-            return
-        _log(f"Found isabelle-semantic-data {latest.version} "
-             f"({_human(latest.size)}).")
+        wanted = _resolve_latest(channel, afp_vectors=afp_vectors)
+        latest = wanted[0]
+        current = not force and _installed_snapshot(sysdir) == (latest.version,
+                                                                latest.build_number)
+        if current:
+            if not afp_vectors or os.path.isdir(installed_vectors):
+                _log(f"Already current: installed snapshot {latest.version} "
+                     f"matches the channel.")
+                return
+            del wanted[0]                           # only the add-on is missing
 
         tmp = tempfile.mkdtemp(prefix=".system_install_", dir=cache)
         try:
+            payload = os.path.join(tmp, "payload")
+            os.makedirs(payload)
             try:
-                conda_file = os.path.join(tmp, latest.filename)
-                _download(f"{channel.rstrip('/')}/noarch/{latest.filename}",
-                          conda_file, latest.size)
-                if latest.sha256 and _sha256(conda_file) != latest.sha256:
-                    raise SnapshotError(
-                        f"{latest.filename}: sha256 mismatch against repodata; "
-                        f"corrupted download or channel — retry.")
-                _log("  extracting...")
-                payload = os.path.join(tmp, "payload")
-                os.makedirs(payload)
-                _extract_conda_payload(conda_file, payload)
-                os.remove(conda_file)
+                for entry in wanted:
+                    _log(f"Found {entry.filename} ({_human(entry.size)}).")
+                    conda_file = os.path.join(tmp, entry.filename)
+                    _download(f"{channel.rstrip('/')}/noarch/{entry.filename}",
+                              conda_file, entry.size)
+                    if entry.sha256 and _sha256(conda_file) != entry.sha256:
+                        raise SnapshotError(
+                            f"{entry.filename}: sha256 mismatch against repodata; "
+                            f"corrupted download or channel — retry.")
+                    _log("  extracting...")
+                    _extract_conda_payload(conda_file, payload)
+                    os.remove(conda_file)
             except OSError as e:
                 import errno
                 if e.errno == errno.ENOSPC:
@@ -677,29 +736,34 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
                         f"(if any) is untouched.") from e
                 raise
 
-            manifest_path = os.path.join(payload, MANIFEST_NAME)
-            if not os.path.isfile(manifest_path):
-                raise SnapshotError(f"the package payload has no {MANIFEST_NAME}")
-            with open(manifest_path, encoding="utf-8") as f:
-                manifest = json.load(f)
-            _check_manifest(manifest)
-            if not os.path.isdir(os.path.join(payload, "semantics.lmdb")):
-                raise SnapshotError("the package payload has no semantics.lmdb")
-            # Record the installed build number (see _installed_snapshot).
-            manifest["build"] = latest.build_number
-            with open(manifest_path, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, indent=2, sort_keys=True)
+            if afp_vectors and not os.path.isdir(os.path.join(payload, AFP_VECTORS_DIR)):
+                raise SnapshotError(f"the package payload has no {AFP_VECTORS_DIR}")
+            if current:
+                os.rename(os.path.join(payload, AFP_VECTORS_DIR), installed_vectors)
+            else:
+                manifest_path = os.path.join(payload, MANIFEST_NAME)
+                if not os.path.isfile(manifest_path):
+                    raise SnapshotError(f"the package payload has no {MANIFEST_NAME}")
+                with open(manifest_path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+                _check_manifest(manifest)
+                if not os.path.isdir(os.path.join(payload, "semantics.lmdb")):
+                    raise SnapshotError("the package payload has no semantics.lmdb")
+                # Record the installed build number (see _installed_snapshot).
+                manifest["build"] = latest.build_number
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, indent=2, sort_keys=True)
 
-            _log("  installing...")
-            try:
-                if os.path.isdir(sysdir):
-                    os.rename(sysdir, old_dir)      # swap rename 1 (out)
-                os.rename(payload, sysdir)          # swap rename 2 (in)
-            except PermissionError as e:
-                # Windows: a live RPC host's open LMDB handles block the
-                # rename-out; POSIX proceeds (the mmap pins the old inode).
-                raise SnapshotError(_IN_USE_ERROR) from e
-            shutil.rmtree(old_dir, ignore_errors=True)
+                _log("  installing...")
+                try:
+                    if os.path.isdir(sysdir):
+                        os.rename(sysdir, old_dir)      # swap rename 1 (out)
+                    os.rename(payload, sysdir)          # swap rename 2 (in)
+                except PermissionError as e:
+                    # Windows: a live RPC host's open LMDB handles block the
+                    # rename-out; POSIX proceeds (the mmap pins the old inode).
+                    raise SnapshotError(_IN_USE_ERROR) from e
+                shutil.rmtree(old_dir, ignore_errors=True)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -709,6 +773,12 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
     # the restart line below.)
     global _system_db_cache
     _system_db_cache = _SYSTEM_DB_UNSET
+
+    restart = "Restart any running RPC host / REPL server to pick it up."
+    if current:                      # no text changed, so there is nothing to purge
+        _log(f"Installed {AFP_VECTORS_PACKAGE} {latest.version}\n"
+             f"to {installed_vectors}.\n{restart}")
+        return
 
     # The system-upgrade purge (VECTOR_INVALIDATION_PLAN §7).  The conda package
     # gets this from its post-link hook; `pull` is the other way the payload can
@@ -720,8 +790,8 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
     try:
         n_purged = purge_vectors_without_a_user_record()
         if n_purged:
-            _log(f"  dropped {n_purged} cached vector(s) that the previous "
-                 f"system DB supplied the text for")
+            _log(f"  dropped {n_purged} cached vector{'' if n_purged == 1 else 's'} that "
+                 f"the previous system DB supplied the text for")
     except Exception as e:
         _log(f"  could not clean the vector cache: {e}\n"
              f"  The database itself was installed correctly.  Re-run with:\n"
@@ -730,8 +800,11 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
     n = (manifest.get("stores", {}).get("semantics.lmdb", {}) or {}).get("entries")
     records = f" ({n:,} records)" if isinstance(n, int) else ""
     _log(f"Installed isabelle-semantic-data {latest.version}{records}\n"
-         f"to {sysdir}.\n"
-         f"Restart any running RPC host / REPL server to pick it up.")
+         f"to {sysdir}.")
+    if not afp_vectors:
+        _log("The embedding vectors of the AFP are not included; each is computed when a query\n"
+             "first needs it. To download them all: isabelle-semantics pull --afp-vectors")
+    _log(restart)
 
 
 # ---------------------------------------------------------------------------
@@ -741,40 +814,104 @@ def install_system_db(*, force: bool = False, channel: str = CHANNEL_URL) -> Non
 _EXPORT_BATCH = 10_000     # keys per write transaction of the compacting rewrite
 
 
-def _ships_predicate() -> 'Callable[[bytes, bytes], bool]':
+def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     """THE test for whether a key belongs in a published artifact -- the snapshot
-    payload here, the site's namespace in contrib/isasearch-web/SEMANTIC_SEARCH_SITE_PLAN.md §8.1.
+    payload here, the site's namespace in contrib/isasearch-web/SEMANTIC_SEARCH_SITE_PLAN.md
+    §8.1: None when it does, otherwise the reason it stays behind.
 
-    (CHECK_OUTDATE_PLAN §9, the export filter job): a published artifact carries
-    PERSISTENT data only.  Drops the 0xF0 global version counter (the publishing
-    machine's counter value is meaningless and harmful elsewhere) and every WIP key
-    -- machine-local working state whose incremental fields carry this machine's
+    ``"wip"`` (CHECK_OUTDATE_PLAN §9, the export filter job): a published artifact
+    carries PERSISTENT data only.  Withholds the 0xF0 global version counter (the
+    publishing machine's counter value is meaningless and harmful elsewhere) and every
+    WIP key -- machine-local working state whose incremental fields carry this machine's
     counter domain.  Prefix-addressed keys go by the key's WIP bit; XOR-prefixed keys
     (thm/rule/experience) go by their constituent list, because the XORed bit is a
     PARITY that two WIP constituents cancel; a legacy record with no constituent list
-    falls back to the bit.  Applied to every copy loop in ``export`` -- records,
-    vectors, embed-status -- one missed loop would be a release leak.
+    falls back to the bit.
 
-    A factory, not a plain function, because the predicate is called once per record
-    and its three helpers live in modules this one must not import at module scope:
-    ``.semantics`` pulls in the whole agent stack, and ``post-install-system-db``
-    imports this module inside a conda post-link hook.  Binding them once here keeps
-    the caller's loop free of a repeated import."""
+    ``"superseded"`` (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §3.1): the key names,
+    the same way, a hash the registry knows that is not of the newest Isabelle release
+    (`theory_hash_registry.current_hashes`).  A hash the registry does not know is not
+    withheld, so `_check_registry_covers` refuses it.
+
+    Registry and theory-status keys, 16-byte hashes, follow the same test.  Refuses when
+    the rule would lose records (`_check_current_interpreted`).
+
+    A factory, not a plain function, because the test runs once per record and its
+    helpers live in modules this one must not import at module scope: ``.semantics``
+    pulls in the whole agent stack, and ``post-install-system-db`` imports this module
+    inside a conda post-link hook."""
     from Isabelle_RPC_Host.theory_hash import is_persistent
     from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
     from .semantics import record_constituent_hashes
+    from .theory_hash_registry import current_hashes, load_theory_generations
+    generations = load_theory_generations()
+    current = current_hashes(generations)
+    _check_current_interpreted(generations, current)
+    superseded = {h for gens in generations.values() for h, _ in gens} - current
 
-    def _ships(key: bytes, val: bytes) -> bool:
+    def _withheld(key: bytes, val: bytes) -> 'str | None':
         if len(key) < 16:
-            return False                 # the 0xF0 global version counter
-        if is_xor_prefixed_key(key):
-            consts = record_constituent_hashes(val)
-            if consts is None:
-                return is_persistent(key)
-            return all(is_persistent(h) for h in consts)
-        return is_persistent(key)
+            return "wip"                 # the 0xF0 global version counter
+        names = record_constituent_hashes(val) if is_xor_prefixed_key(key) else (key[:16],)
+        if names is None:
+            return None if is_persistent(key) else "wip"
+        if not all(is_persistent(h) for h in names):
+            return "wip"
+        return None if superseded.isdisjoint(names) else "superseded"
 
-    return _ships
+    return _withheld
+
+
+def _ships_predicate() -> 'Callable[[bytes, bytes], bool]':
+    """`_withheld_reason` for a caller that does not ask for the reason."""
+    withheld = _withheld_reason()
+    return lambda key, val: withheld(key, val) is None
+
+
+def _check_current_interpreted(generations: 'dict[str, list[tuple[bytes, int]]]',
+                               current: 'set[bytes]') -> None:
+    """Refuse a store in which a theory was not interpreted under its current hash.
+
+    A hash enters the registry before any interpretation, also on a dry run, and then
+    supersedes the one that has the records: a stray hash of HOL.List would withhold a
+    quarter of the corpus without a word.  Two cases, for a current hash:
+
+      - cut off: it has a theory-status record that is not ``finished``;
+      - never begun: it has no theory-status record and no record names it, while the
+        key of some record begins with an older hash of the same name.  An older hash
+        that is one constituent among several does not count: a theory that is never
+        interpreted (`base_theories` in semantic_store.ML) may be one."""
+    from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
+    from .semantics import Semantic_DB, record_constituent_hashes
+    refused: 'list[str]' = []
+    unseen: 'dict[bytes, str]' = {}
+    for name, gens in generations.items():
+        for h in (h for h, _ in gens if h in current):
+            if h in Semantic_DB:
+                if not Semantic_DB.is_thy_interpreted(h):
+                    refused.append(name)
+            elif any(len(k) > 16 for old, _ in gens if old != h
+                     for k, _ in Semantic_DB.iter_items(prefix=old)):
+                unseen[h] = name
+    if unseen:
+        for k, v in Semantic_DB._iter_entity_items():
+            for h in ((record_constituent_hashes(v) or ())
+                      if is_xor_prefixed_key(k) else (k[:16],)):
+                unseen.pop(h, None)
+            if not unseen:
+                break
+    refused += unseen.values()
+    if refused:
+        n = len(refused)
+        shown = ", ".join(sorted(refused)[:20]) + (f", ... (and {n - 20} more)" if n > 20 else "")
+        raise SnapshotError(
+            f"{n} theor{'y is' if n == 1 else 'ies are'} not fully interpreted under the "
+            f"current hash, so records would be missing: {shown}\n"
+            f"  - If that hash is a stray one, restore the release's own: "
+            f"`isabelle-semantics collect --migrate-on-hash-change --dry-run` over its sessions.\n"
+            f"  - If it is the release's, complete the `collect`.\n"
+            f"  - If the theory was removed on purpose, remove its older hash as well.\n"
+            f"  - Or export from a fresh snapshot.")
 
 
 # The fields only the build store keeps (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md
@@ -786,196 +923,226 @@ _BUILD_ONLY_FIELDS = dict.fromkeys((
     "migrated_from"))
 
 
-def _shipped_record(raw: bytes) -> bytes:
-    """An entity record as the payload carries it: the build-only fields None.
-    An undecodable record stops the export rather than ship unstripped."""
+def _shipped_record(rec: 'Any') -> bytes:
+    """An entity record as the payload carries it: the build-only fields None."""
     from .semantics import Semantic_DB
-    return Semantic_DB._encode(Semantic_DB._decode(raw)._replace(**_BUILD_ONLY_FIELDS))
+    return Semantic_DB._encode(rec._replace(**_BUILD_ONLY_FIELDS))
+
+
+def _position_tree(rec: 'Any') -> 'str | None':
+    """Which tree a record's entity is declared in: "AFP", "distribution", "other" (an
+    absolute path of the build machine), or None when it has no position.  The three
+    forms are Tools/entity_position.ML's."""
+    if rec.position is None:
+        return None
+    path = rec.position[0]
+    return ("AFP" if path.startswith("$AFP/") else
+            "distribution" if path.startswith("~~/") else "other")
+
+
+def _in_afp(key: bytes, rec: 'Any', afp_theories: 'set[bytes]') -> bool:
+    """Whether a record is the AFP's: declared there, or naming an AFP theory.  Both
+    halves are needed.  A theorem's key names the theories of its constants, not the one
+    that states it, so an AFP lemma about lists names the distribution only; and a
+    record without a position may still name an AFP theory."""
+    from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
+    if _position_tree(rec) == "AFP":
+        return True
+    if is_xor_prefixed_key(key):
+        return any(bytes(h) in afp_theories for _, h in rec.theory_constituents or ())
+    return key[:16] in afp_theories
+
+
+class _Store_Writer:
+    """A fresh store of the payload, written in batches (the compacting rewrite)."""
+
+    def __init__(self, path: str, map_size: int):
+        self._path = path
+        self._env = lmdb.open(path, map_size=map_size)
+        self._batch: 'list[tuple[bytes, bytes]]' = []
+
+    def put(self, key: bytes, val: bytes) -> None:
+        self._batch.append((key, val))
+        if len(self._batch) >= _EXPORT_BATCH:
+            self._flush()
+
+    def _flush(self) -> None:
+        with self._env.begin(write=True) as txn:
+            for k, v in self._batch:
+                txn.put(k, v)
+        self._batch = []
+
+    def close(self) -> dict:
+        """Write the rest and close; the store's entry in the manifest."""
+        self._flush()
+        entries = self._env.stat()["entries"]
+        self._env.close()
+        return {"entries": entries,
+                "bytes": os.path.getsize(os.path.join(self._path, "data.mdb"))}
 
 
 def export(outdir: str) -> dict:
-    """Rewrite the layered store at ``semantic_DB_dir()`` into a publishable
-    system-DB payload at ``outdir``; returns the stamped manifest.
+    """Rewrite the layered store at ``semantic_DB_dir()`` into the two payloads of a
+    release, ``outdir/isabelle-semantic-data`` and ``outdir/isabelle-semantic-data-vec-afp``
+    (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §3.2, §3.6); returns the manifest of the first.
 
-    On the CI runner the input is the HF cache's user DB (single-layer, so the
-    facade reads it straight); the five jobs (§5 of the plan):
+    On the release machine the input is the snapshot's user DB (single-layer, so the
+    facade reads it straight); the jobs:
 
       ① omit tombstoned keys everywhere -- records AND their vectors; the
         tombstones themselves never ship (``iter_items`` and the L23 vector
-        resolution give this for free);
-      ② rebuild the experience index over the records it ships, read before
-        stripping: a copy's ``migrated_from`` names the record it replaces (the
-        input's live index is NOT shipped);
-      ③ stamp ``MANIFEST.json`` (``created_at`` = build time, the L15 clock;
-        store stats);
-      ④ compacting rewrite -- the key-by-key copy into fresh stores drops free
+        resolution give this for free) -- and whatever `_withheld_reason` names;
+      ② rebuild the experience index over the records it ships (the input's live
+        index is NOT shipped);
+      ③ the vectors of the AFP's records (`_in_afp`) go to the second payload, every
+        other one to the first; a record that has a text but no vector stops the export.
+        No embed-status key ships: nothing reads one, and beside vectors that are not
+        there it would be false;
+      ④ stamp both ``MANIFEST.json`` with one ``created_at`` (the build time, the L15
+        clock), so the packages have one version;
+      ⑤ compacting rewrite -- the key-by-key copy into fresh stores drops free
         pages as a side effect;
-      ⑤ run the gates over the output.
+      ⑥ run the gates over the output.
     """
     import contextlib
-    from .semantics import SEMANTICS_MAP_SIZE, Semantic_DB
-    from .semantic_embedding import VECTOR_MAP_SIZE, Vector_Store
+    from collections import Counter
+    from Isabelle_RPC_Host.theory_hash import THEORY_HASH_MAP_SIZE
+    from Isabelle_RPC_Host.universal_key import EntityKind, is_xor_prefixed_key
+    from .semantics import SEMANTICS_MAP_SIZE, Semantic_DB, document_text_of
+    from .semantic_embedding import VECTOR_MAP_SIZE, Vector_Store, vector_store_names
     from .experience_index import Experience_Index
+    from . import theory_hash_registry
 
     outdir = os.path.abspath(outdir)
     if os.path.isdir(outdir) and os.listdir(outdir):
         raise SnapshotError(f"{outdir} exists and is not empty")
-    os.makedirs(outdir, exist_ok=True)
-    cache = semantic_DB_dir()
+    data_dir = os.path.join(outdir, DATA_PACKAGE)
+    afp_dir = os.path.join(outdir, AFP_VECTORS_PACKAGE)
+    withheld = _withheld_reason()                 # first: it refuses an unfit store
+    os.makedirs(data_dir)
+    os.makedirs(afp_dir)
+    data_stores: 'dict[str, dict]' = {}
+    afp_stores: 'dict[str, dict]' = {}
 
-    # ①/④ records: the layered visible view, batched into fresh (hence
-    # compacted) stores.
     _log("  exporting records...")
-
-    # ②' the payload contains PERSISTENT data only; see _ships_predicate.
-    from Isabelle_RPC_Host.theory_hash import is_persistent as _hash_persistent
-    from Isabelle_RPC_Host.universal_key import EntityKind
-    _ships = _ships_predicate()
-
-    out_sem = lmdb.open(os.path.join(outdir, "semantics.lmdb"),
-                        map_size=SEMANTICS_MAP_SIZE)
-    n_records = 0
-    n_wip_dropped = 0
-    batch: list[tuple[bytes, bytes]] = []
+    out = _Store_Writer(os.path.join(data_dir, "semantics.lmdb"), SEMANTICS_MAP_SIZE)
+    dropped: 'Counter[str]' = Counter()
+    afp_theories: 'set[bytes]' = set()
+    elsewhere: 'set[str]' = set()                  # source files outside the two trees
     exp_tag = int(EntityKind.EXPERIENCE)
-    experiences: list[tuple[bytes, bytes]] = []    # shipped, before stripping (②)
-
-    def _flush(env: lmdb.Environment) -> None:
-        nonlocal batch
-        if batch:
-            with env.begin(write=True) as txn:
-                for k, v in batch:
-                    txn.put(k, v)
-            batch = []
-
+    experiences: 'list[tuple[bytes, bytes]]' = []
     for k, v in Semantic_DB.iter_items():
-        if not _ships(k, v):
-            n_wip_dropped += 1
+        if (reason := withheld(k, v)) is not None:
+            dropped[reason] += 1
             continue
-        # a 16-byte key is a theory-status record, not an entity
+        if len(k) <= 16:
+            out.put(k, v)                          # a theory-status record
+            continue
+        # An undecodable record stops the export rather than ship unstripped.
+        rec = Semantic_DB._decode(v)
+        tree = _position_tree(rec)
+        if tree == "AFP" and not is_xor_prefixed_key(k):
+            afp_theories.add(k[:16])
+        elif tree == "other":
+            elsewhere.add(rec.position[0])
+        shipped = _shipped_record(rec)
         if len(k) == 32 and k[16] == exp_tag:
-            experiences.append((k, v))
-        batch.append((k, v if len(k) <= 16 else _shipped_record(v)))
-        n_records += 1
-        if len(batch) >= _EXPORT_BATCH:
-            _flush(out_sem)
-    _flush(out_sem)
-    if n_wip_dropped:
-        _log(f"  dropped {n_wip_dropped} WIP/counter key(s) from the payload")
+            experiences.append((k, shipped))
+        out.put(k, shipped)
+    data_stores["semantics.lmdb"] = out.close()
+    for reason, n in sorted(dropped.items()):
+        _log(f"  left out {n} {reason} key{'' if n == 1 else 's'}")
+    if elsewhere:
+        n = len(elsewhere)
+        raise SnapshotError(
+            f"records to be shipped were declared in {n} file{'' if n == 1 else 's'} outside "
+            f"the distribution and the AFP: {', '.join(sorted(elsewhere)[:5])}"
+            f"{', ...' if n > 5 else ''}. Remove these theories (`isabelle-semantics remove`), "
+            f"or collect them from $AFP.")
 
-    # ② the system experience index of the payload, over the shipped records
-    # read before stripping (the payload's migrated_from is None).
+    # ② the system experience index of the payload.
     _log("  building the experience index...")
-    out_idx = lmdb.open(os.path.join(outdir, "experience_index.lmdb"),
-                        map_size=1 << 27)
+    idx_path = os.path.join(data_dir, "experience_index.lmdb")
+    out_idx = lmdb.open(idx_path, map_size=1 << 27)
     n_exp = Experience_Index.rebuild(
         Semantic_DB._scan_experiences(experiences), env=out_idx)
-    _log(f"  {n_exp} experience(s) indexed")
+    data_stores["experience_index.lmdb"] = {"entries": out_idx.stat()["entries"]}
+    out_idx.close()
+    data_stores["experience_index.lmdb"]["bytes"] = os.path.getsize(
+        os.path.join(idx_path, "data.mdb"))
+    _log(f"  {n_exp} experience{'' if n_exp == 1 else 's'} indexed")
 
-    # ① vectors: every store visible in the layered world (user cache stores
-    # plus any system stores), resolved per key by the L23 binding rule, so the
-    # published text-vector pairing equals the local read view.  The 16-byte
-    # embed-status keys ride along, user layer winning.
-    sysdb = validated_system_db()
-    store_names = {s for s in _store_dirs(cache) if s != "semantics.lmdb"}
-    if sysdb is not None:
-        store_names |= {s for s in _store_dirs(sysdb.path) if s != "semantics.lmdb"}
-    stores_meta: dict[str, dict] = {}
-    for store in sorted(store_names):
+    # ③ every vector store visible in the layered world, resolved per key by the
+    # vector-layer rule, so the published text-vector pairing equals the local read view.
+    store_names = vector_store_names()
+    for store in store_names:
         _log(f"  exporting {store}...")
         shell = Vector_Store.__new__(Vector_Store)
-        shell.path = os.path.join(cache, store)
-        out_vec = lmdb.open(os.path.join(outdir, store), map_size=VECTOR_MAP_SIZE)
-        n_vecs = 0
+        shell.path = os.path.join(semantic_DB_dir(), store)
+        data_out = _Store_Writer(os.path.join(data_dir, store), VECTOR_MAP_SIZE)
+        afp_out = _Store_Writer(os.path.join(afp_dir, store), VECTOR_MAP_SIZE)
+        without_vector: 'list[bytes]' = []
         with contextlib.ExitStack() as stack:
             get = shell._raw_getter(stack)
-            for k, _v in Semantic_DB.iter_items():
-                if len(k) == 16:
-                    continue                        # thy status, not an entity
-                if not _ships(k, _v):
-                    continue                        # ②': persistent data only
+            for k, v in Semantic_DB.iter_items():
+                if len(k) <= 16 or withheld(k, v) is not None:
+                    continue
+                rec = Semantic_DB._decode(v)
                 vec = get(k)
                 if vec is not None:
-                    batch.append((k, bytes(vec)))
-                    n_vecs += 1
-                    if len(batch) >= _EXPORT_BATCH:
-                        _flush(out_vec)
-            _flush(out_vec)
-        # embed-status keys (16-byte), user wins over system.  The system store
-        # goes through the guarded process-wide read-only open: _raw_getter
-        # above has already opened this very path (py-lmdb refuses a second
-        # open), and an unopenable store degrades instead of crashing export.
-        status: dict[bytes, bytes] = {}
-        from .semantic_embedding import _try_system_store_env
-        sys_env = (_try_system_store_env(os.path.join(sysdb.path, store))
-                   if sysdb is not None else None)
-        if sys_env is not None:
-            with sys_env.begin() as txn:
-                for k, v in txn.cursor():
-                    if len(bytes(k)) == 16 and _hash_persistent(bytes(k)):
-                        status[bytes(k)] = bytes(v)     # ②': no WIP embed status
-        if os.path.isdir(shell.path):
-            with shell._env.begin() as txn:
-                for k, v in txn.cursor():
-                    if len(bytes(k)) == 16 and _hash_persistent(bytes(k)):
-                        status[bytes(k)] = bytes(v)     # ②': no WIP embed status
-        with out_vec.begin(write=True) as txn:
-            for k, v in status.items():
-                txn.put(k, v)
+                    (afp_out if _in_afp(k, rec, afp_theories) else data_out).put(k, bytes(vec))
+                elif document_text_of(rec) is not None:
+                    without_vector.append(k)
         model = _model_of(store)
-        stores_meta[store] = {
-            "entries": out_vec.stat()["entries"],
-            **({"model": model, "dimension": _local_dimension(model)}
-               if model else {})}
-        out_vec.close()
+        about = {"model": model, "dimension": _local_dimension(model)} if model else {}
+        data_stores[store] = {**data_out.close(), **about}
+        afp_stores[store] = {**afp_out.close(), **about}
+        if without_vector:
+            n = len(without_vector)
+            raise SnapshotError(
+                f"{n} record{' has a text' if n == 1 else 's have texts'} but no vector in "
+                f"{store} (e.g. {', '.join(k.hex() for k in without_vector[:5])}); run "
+                f"`isabelle-semantics embed` first")
 
     # ① the theory-hash registry (registry plan §6.3): its own branch, NOT a
-    # _store_dirs entry -- everything _store_dirs yields besides semantics.lmdb
-    # is treated as a vector store (§6.1).  The layered scan supplies
-    # user-over-system; persistent entries only (②': WIP never ships).
+    # vector store.  The layered scan supplies user-over-system.
     _log("  exporting theory_hash.lmdb...")
-    import Isabelle_Semantic_Embedding.theory_hash_registry as theory_hash_registry
-    from Isabelle_RPC_Host.theory_hash import THEORY_HASH_MAP_SIZE
-    out_reg = lmdb.open(os.path.join(outdir, "theory_hash.lmdb"),
-                        map_size=THEORY_HASH_MAP_SIZE)
-    n_reg = 0
-    with out_reg.begin(write=True) as txn:
-        for k, v in theory_hash_registry.iter_items():
-            if not _hash_persistent(k):
-                continue
-            txn.put(k, v)
-            n_reg += 1
-    _log(f"  {n_reg} registry entr(ies) shipped")
-    stores_meta["theory_hash.lmdb"] = {"entries": out_reg.stat()["entries"]}
-    out_reg.close()
+    out = _Store_Writer(os.path.join(data_dir, "theory_hash.lmdb"), THEORY_HASH_MAP_SIZE)
+    for k, v in theory_hash_registry.iter_items():
+        if withheld(k, v) is None:
+            out.put(k, v)
+    data_stores["theory_hash.lmdb"] = out.close()
+    n = data_stores["theory_hash.lmdb"]["entries"]
+    _log(f"  {n} registry entr{'y' if n == 1 else 'ies'} shipped")
 
-    stores_meta["semantics.lmdb"] = {"entries": out_sem.stat()["entries"]}
-    stores_meta["experience_index.lmdb"] = {"entries": out_idx.stat()["entries"]}
-    out_sem.close()
-    out_idx.close()
-    for store, meta in stores_meta.items():
-        meta["bytes"] = os.path.getsize(os.path.join(outdir, store, "data.mdb"))
+    # ④ the manifests: created_at is THE version clock (L15).
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # ③ the manifest: created_at is THE version clock (L15).
-    manifest = {
-        "schema_version": SCHEMA_VERSION,
-        "vector_format": VECTOR_FORMAT,
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "stores": stores_meta,
-    }
-    with open(os.path.join(outdir, MANIFEST_NAME), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, sort_keys=True)
+    def _stamp(payload: str, stores: 'dict[str, dict]') -> dict:
+        manifest = {"schema_version": SCHEMA_VERSION, "vector_format": VECTOR_FORMAT,
+                    "created_at": created_at, "stores": stores}
+        with open(os.path.join(payload, MANIFEST_NAME), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+        return manifest
 
-    # ⑤ the gates, over what was actually written.
+    manifest = _stamp(data_dir, data_stores)
+    _stamp(afp_dir, afp_stores)
+
+    # ⑥ the gates, over what was actually written.
     _log("  running the gates...")
     _check_manifest(manifest)
-    _check_no_legacy(os.path.join(outdir, "semantics.lmdb"))
-    _check_registry_covers(os.path.join(outdir, "semantics.lmdb"),
-                           os.path.join(outdir, "theory_hash.lmdb"))
-    for store in sorted(store_names):
-        _check_vector_format(os.path.join(outdir, store), _model_of(store))
-    _log(f"Exported {n_records} record(s) to {outdir} "
-         f"(version {version_of_created_at(manifest['created_at'])}).")
+    _check_no_legacy(os.path.join(data_dir, "semantics.lmdb"))
+    _check_registry_covers(os.path.join(data_dir, "semantics.lmdb"),
+                           os.path.join(data_dir, "theory_hash.lmdb"))
+    for store in store_names:
+        _check_vector_format(os.path.join(data_dir, store), _model_of(store))
+        _check_vector_format(os.path.join(afp_dir, store), _model_of(store))
+    _check_no_afp_vectors(data_dir, store_names)
+    n = data_stores["semantics.lmdb"]["entries"]
+    n_vec, n_afp = (sum(stores[s]["entries"] for s in store_names)
+                    for stores in (data_stores, afp_stores))
+    _log(f"Exported version {version_of_created_at(created_at)} to {outdir}: "
+         f"{n} entries in semantics.lmdb, {n_vec} vectors, and {n_afp} vectors of the AFP.")
     return manifest
 
 
@@ -1003,6 +1170,13 @@ def status() -> None:
             records = f", {n:,} records" if isinstance(n, int) else ""
             _log(f"         snapshot {version} "
                  f"(created {created:%Y-%m-%d %H:%M} UTC){records}")
+            if sysdb.afp_vectors is not None:
+                with open(os.path.join(sysdb.afp_vectors, MANIFEST_NAME), encoding="utf-8") as f:
+                    n = sum(s["entries"] for s in json.load(f)["stores"].values())
+                _log(f"         vectors of the AFP: {n:,}")
+            else:
+                _log("         vectors of the AFP: not installed, computed when a query "
+                     "first needs them")
         except Exception as e:
             _log(f"         (unreadable manifest: {e})")
 

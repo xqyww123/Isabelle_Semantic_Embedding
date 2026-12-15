@@ -176,7 +176,7 @@ def test_the_document_text_of_each_category():
 
 # --- §3.2: the key ------------------------------------------------------------------
 
-def test_the_key_of_a_formalization_experience():
+def test_the_key_of_a_formalization_experience(cache):  # noqa: F811
     key = ES.experience_key("formalization", [], "n", "When.", "Do this.", [])
     assert key[:16] == bytes(16) and key[16] == int(EntityKind.EXPERIENCE)
     assert key != ES.experience_key("proof", [], "n", "When.", "Do this.", [])

@@ -642,20 +642,6 @@ def cmd_remove(args: argparse.Namespace) -> None:
 # prune / orphans (CHECK_OUTDATE_PLAN §10: batch deletion, not GC)
 # ---------------------------------------------------------------------------
 
-def _load_theory_generations() -> 'dict[str, list[tuple[bytes, int]]]':
-    """theory long name -> [(hash, ts)] from theory_hash.lmdb, PERSISTENT
-    hashes only (WIP garbage belongs to clean_wip, §10).  ts is the
-    last-touched time the registry keeps per hash (puts overwrite)."""
-    from Isabelle_RPC_Host.theory_hash import is_persistent
-    out: 'dict[str, list[tuple[bytes, int]]]' = defaultdict(list)
-    for key, val in theory_hash_registry.iter_items():
-        if not is_persistent(key):
-            continue
-        name, ts = theory_hash_registry.decode_entry(val)
-        out[name].append((key, ts))
-    return out
-
-
 def _prune_backup() -> None:
     """The prune-owned rolling backup (§10, approved variant (a)): ONE copy of
     the semantics.lmdb store alone, refreshed in place -- copy to a temp
@@ -724,7 +710,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
                  "registry timestamp -- covers the common case")
     system_sem_path = _system_sem_path()
     thy_hashes_in_db, tombstoned_keys = _discover_theory_hashes(system_sem_path)
-    generations = _load_theory_generations()
+    generations = theory_hash_registry.load_theory_generations()
 
     # Generations that actually own records, newest first, per name.
     live: 'dict[str, list[tuple[bytes, int]]]' = {
@@ -1152,14 +1138,15 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 def cmd_pull(args: argparse.Namespace) -> None:
     from Isabelle_Semantic_Embedding import snapshot_sync
-    _run_fail_fast(snapshot_sync.install_system_db, force=args.force)
+    _run_fail_fast(snapshot_sync.install_system_db, afp_vectors=args.afp_vectors,
+                   force=args.force)
 
 
 def cmd_post_install_system_db(args: argparse.Namespace) -> None:
     """Run the system-upgrade purge.  THE ENTRY POINT OF THE CONDA POST-LINK HOOK.
 
     Called by isabelle-semantic-data's post-link script, which fires exactly when
-    the payload changes and before any process can read it.  That timing is what
+    the payload changes.  That timing is what
     makes the whole design cheap: no remembered created_at, no comparison, no
     bootstrap case, no marker file, no per-process check, and none of the
     deadlock hazard a lazy trigger inside validated_system_db() would have
@@ -1179,8 +1166,8 @@ def cmd_post_install_system_db(args: argparse.Namespace) -> None:
             purge_vectors_without_a_user_record)
         n = purge_vectors_without_a_user_record()
         if n:
-            print(f"Dropped {n} cached vector(s) that the previous semantic "
-                  f"database supplied the text for.")
+            print(f"Dropped {n} cached vector{'' if n == 1 else 's'} that the previous "
+                  f"semantic database supplied the text for.")
     except Exception as e:
         print(f"[Semantic_Embedding] Could not clean the vector cache after the "
               f"semantic database was installed: {e}\n"
@@ -1616,6 +1603,10 @@ def main() -> None:
     p_pull = sub.add_parser("pull",
         help="Install or update the read-only system DB from the conda channel "
              "into <cache>/system (manual, explicit; atomic swap)")
+    p_pull.add_argument("--afp-vectors", action="store_true",
+        help="Also install the embedding vectors of the AFP, which are otherwise "
+             "computed when a query first needs them. Later pulls keep them up to date; "
+             "to drop them, delete <cache>/system/vec-afp.")
     p_pull.add_argument("--force", action="store_true",
         help="Install even when the installed snapshot already matches the channel.")
 
@@ -1627,9 +1618,9 @@ def main() -> None:
 
     # export
     p_export = sub.add_parser("export",
-        help="Rewrite the store at SEMANTIC_DB_DIR into a publishable system-DB "
-             "payload: tombstones dropped, experience index rebuilt, manifest "
-             "stamped, gates run. Used by CI; offline.")
+        help="Rewrite the store at SEMANTIC_DB_DIR into the payloads of the two data "
+             "packages: tombstones and superseded generations dropped, experience index "
+             "rebuilt, manifests stamped, gates run. Used by the release; offline.")
     p_export.add_argument("outdir", help="Output directory (must be empty or absent)")
 
     # The public search site's export and page pipeline live in
