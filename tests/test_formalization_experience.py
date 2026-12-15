@@ -1,0 +1,490 @@
+"""Experiences of two categories (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §12, the
+tests of §9 steps 1 and 2): the record's category, the key and the document text,
+reading by category, writing through write_experience and its rule, the embedding
+service failing, and isabelle-semantics' experiences / remove / orphans.  An isolated
+layered DB, a fake connection and a fake provider; no Isabelle, no API.
+Run with  python -m pytest contrib/Semantic_Embedding/tests/test_formalization_experience.py
+"""
+import asyncio
+import hashlib
+from argparse import Namespace
+
+import diskcache
+import lmdb
+import msgpack
+import numpy as np
+import pytest
+
+import Isabelle_Semantic_Embedding.experience_store as ES
+import Isabelle_Semantic_Embedding.semantic_embedding as SE
+import Isabelle_Semantic_Embedding.semantics as S
+import Isabelle_Semantic_Embedding.snapshot_sync as SS
+from Isabelle_RPC_Host.universal_key import EntityKind
+from Isabelle_Semantic_Embedding import isabelle_semantics as cli
+from Isabelle_Semantic_Embedding.document_text import document_text_of, experience_document_text
+from Isabelle_Semantic_Embedding.experience_index import _GLOBAL, Experience_Index
+from layered_db import cache, mk_system, reset_singletons  # noqa: F401
+
+D = 64
+A_HASH = bytes.fromhex("22" * 16)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def vec(text: str) -> np.ndarray:
+    """The fake embedding of a text: a unit vector drawn from its last line, which in
+    an experience's document text and in the duplicate check's query is when to use."""
+    seed = int.from_bytes(hashlib.sha256(text.splitlines()[-1].encode()).digest()[:8], "little")
+    v = np.random.default_rng(seed).standard_normal(D).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+class FakeConnection:
+    """Answers Experience.constituents with `constituents` (or every pattern
+    containing "BAD" as unreadable), Context.loaded_theory_hashes with `loaded`, and
+    Context.experiences with hit rate 1 for each candidate; counts every callback."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.constituents = [("Tst.A", A_HASH)]
+        self.loaded = [A_HASH]
+        self.store = None
+        self.request_state = {}
+
+    async def callback(self, name, arg):
+        self.calls.append(name)
+        if name == "Experience.constituents":
+            _ctxt, patterns = arg
+            bad = [f"Could not parse pattern \"{p}\"." for p in patterns if "BAD" in p]
+            return ([], bad) if bad else (self.constituents, [])
+        if name == "Context.loaded_theory_hashes":
+            return self.loaded
+        if name == "Context.experiences":
+            _ctxt, (_pats, available) = arg
+            return [(uk, 1.0) for uk, _ in available]
+        if name == "Semantic_Store.excluded_theory_names":
+            return []
+        return [], []
+
+    async def semantic_vector_store(self):
+        return self.store
+
+    def new_request(self):
+        self.request_state = {}
+
+    async def config_lookup(self, name, ctxt=None):
+        return None
+
+    async def tracing(self, msg):
+        pass
+
+    async def warning(self, msg):
+        pass
+
+
+@pytest.fixture
+def world(cache, tmp_path):  # noqa: F811
+    """A store over the test's own DB with the fake provider and connection."""
+    class Provider(SE.Embedding_Provider):
+        def __init__(self):
+            self.canonical_model = "fake-model"
+            self.model = "fake-model"
+            self.dimension = D
+            self.normalize = False
+            self.max_request_size = 100
+            self.default_score, self.default_local_score = 0.1, 0.3
+
+        async def _embed(self, text):
+            return SE.EmbedResult(np.stack([vec(t) for t in text]), len(text))
+
+        async def _log(self, msg):
+            pass
+
+    embed_cache = diskcache.Cache(str(tmp_path / "embed_cache"), size_limit=1 << 24)
+    SE.Embedding_Provider._cache = embed_cache
+    conn = FakeConnection()
+    conn.store = S.Semantic_Vector_Store(emb_provider=Provider(), connection=conn)
+    yield conn
+    SE.Embedding_Provider._cache = None
+    embed_cache.close()
+
+
+def write(conn, category, name, when, experience="Do this.", patterns=None,
+          created=None, pending=None):
+    """write_experience, its state given or fresh; returns (outcome, pending, created)."""
+    created = {} if created is None else created
+    if category == "proof" and patterns is None:
+        patterns = ["f ?x"]
+    outcome, pending = run(ES.write_experience(conn, "ctxt", category, name, when,
+                                               experience, patterns, created, pending))
+    return outcome, pending, created
+
+
+def exp_record(category, name="e", when="When.", patterns=None, consts=()):
+    return S.SemanticRecord(
+        EntityKind.EXPERIENCE, name, None, when, None, list(consts), "Do this.",
+        (patterns or ["f ?x"]) if category == "proof" else None,
+        experience_category=None if category == "proof" else category)
+
+
+def stored_names(category):
+    keys = sorted(Experience_Index.all_keys())
+    return sorted(r.name for r in S.Semantic_DB.get_many(keys)
+                  if r is not None and S.experience_category_of(r) == category)
+
+
+# --- §3.1: the record ---------------------------------------------------------
+
+def test_a_record_of_sixteen_fields_reads_as_a_proof_experience():
+    rec = exp_record("proof")
+    raw = S.pack_fields(msgpack.unpackb(S.Semantic_DB._encode(rec))[:16])
+    old = S.Semantic_DB._decode(raw)
+    assert old.experience_category is None and S.experience_category_of(old) == "proof"
+    assert old == rec
+
+
+@pytest.mark.parametrize("category", ["proof", "formalization"])
+def test_each_category_decodes_to_what_was_encoded(category):
+    rec = exp_record(category)
+    raw = S.Semantic_DB._encode(rec)
+    assert len(msgpack.unpackb(raw)) == S.RECORD_FIELD_COUNT == 17
+    assert S.Semantic_DB._decode(raw) == rec
+    assert S.experience_category_of(S.Semantic_DB._decode(raw)) == category
+
+
+def test_the_category_is_a_field_of_the_embedded_document():
+    with pytest.raises(AssertionError):
+        S.Semantic_DB._check_raw_put_grant("test", ["experience_category"])
+
+
+# --- §3.3 item 3: the document text -----------------------------------------------
+
+def test_the_document_text_of_each_category():
+    proof = exp_record("proof", when="Proving a derivative.", patterns=["DERIV ?f ?x :> ?D"])
+    assert document_text_of(proof) == experience_document_text(
+        ["DERIV ?f ?x :> ?D"], "Proving a derivative.")
+    assert document_text_of(proof._replace(goal_patterns=None)) is None
+    assert document_text_of(exp_record("formalization", when="Stating a property of `card A`.")) == (
+        "This is an experience that aims to help formalize mathematics in Isabelle.\n"
+        "The experience should be used in the following situation:\n"
+        "Stating a property of `card A`.")
+
+
+# --- §3.2: the key ------------------------------------------------------------------
+
+def test_the_key_of_a_formalization_experience():
+    key = ES.experience_key("formalization", [], "n", "When.", "Do this.", [])
+    assert key[:16] == bytes(16) and key[16] == int(EntityKind.EXPERIENCE)
+    assert key != ES.experience_key("proof", [], "n", "When.", "Do this.", [])
+    # whitespace is normalised, as in AoA's key
+    assert key == ES.experience_key("formalization", [], " n ", "When.\n", "Do  this.", [])
+    assert SS._ships_predicate()(key, S.Semantic_DB._encode(exp_record("formalization")))
+
+
+# --- §3.3 item 1: reading by category --------------------------------------------
+
+def store_both(conn):
+    """One proof experience of theory A, one global proof experience, one
+    formalization experience; returns their keys."""
+    p = ES.experience_key("proof", [("Tst.A", A_HASH)], "p", "When p.", "Do this.", ["f ?x"])
+    g = ES.experience_key("proof", [], "g", "When g.", "Do this.", ["?P"])
+    f = ES.experience_key("formalization", [], "f", "When f.", "Do this.", [])
+    for key, rec in ((p, exp_record("proof", "p", "When p.", consts=[("Tst.A", A_HASH)])),
+                     (g, exp_record("proof", "g", "When g.", patterns=["?P"])),
+                     (f, exp_record("formalization", "f", "When f."))):
+        run(ES.put_experience(conn.store, key, rec))
+    return p, g, f
+
+
+def test_each_category_reads_its_own_experiences(world):
+    p, g, f = store_both(world)
+    world.calls.clear()
+    assert run(world.store._experience_hits(["g ?y", "h ?z"], "ctxt", "formalization")) == {f: 1.0}
+    assert world.calls == []                       # no round trip to Isabelle
+    assert run(world.store._experience_hits([], "ctxt", "proof")) == {p: 1.0, g: 1.0}
+
+
+def test_lookup_returns_the_experiences_of_the_hosts_category(world):
+    p, g, f = store_both(world)
+    kinds = [EntityKind.EXPERIENCE]
+
+    def found(**kw):
+        results, _, _ = run(world.store.lookup("When f.", 10, kinds, interpret_in_auto_embed=False,
+                                               ctxt="ctxt", **kw))
+        return sorted(r.name for _, r in results)
+    assert found() == []                                         # no category: none
+    world.calls.clear()
+    assert found(experience_category="formalization", term_patterns=["g ?y", "h ?z"]) == ["f"]
+    assert "Context.loaded_theory_hashes" not in world.calls
+    assert "Context.experiences" not in world.calls
+    assert found(experience_category="proof") == ["g", "p"]
+
+
+# --- §4.2 and §4.3: writing -------------------------------------------------------
+
+@pytest.mark.parametrize("field", ["name", "when_to_use", "experience"])
+def test_an_empty_field_is_refused(world, field):
+    args = {"name": "n", "when_to_use": "When.", "experience": "Do this."} | {field: "  "}
+    outcome, pending, _ = write(world, "formalization", args["name"], args["when_to_use"],
+                                args["experience"])
+    assert outcome == ES.Empty_Field(field) and pending is None
+    assert stored_names("formalization") == []
+
+
+def test_a_proof_experience_needs_a_pattern(world):
+    assert write(world, "proof", "n", "When.", patterns=[])[0] == ES.Empty_Field("patterns")
+    assert write(world, "proof", "n", "When.", patterns=[" "])[0] == ES.Empty_Field("patterns")
+
+
+def test_an_unreadable_pattern_is_refused_with_isabelles_lines(world):
+    shown = ES.Pending_Refusal("other", {})
+    outcome, pending, _ = write(world, "proof", "n", "When.", patterns=["f ?x", "BAD(", "BAD)"],
+                                pending=shown)
+    assert outcome == ES.Unreadable_Patterns(['Could not parse pattern "BAD(".',
+                                              'Could not parse pattern "BAD)".'])
+    assert pending is shown
+    assert stored_names("proof") == []
+
+
+def test_a_formalization_experience_asks_nothing_of_isabelle(world):
+    world.calls.clear()
+    outcome, _, created = write(world, "formalization", "card", "Stating a property of `card A`.")
+    assert isinstance(outcome, ES.Saved) and created == {"card": outcome.key}
+    assert world.calls == []
+    rec = S.Semantic_DB[outcome.key]
+    assert rec.theory_constituents == [] and rec.goal_patterns is None
+    assert rec.experience_category == "formalization"
+    assert outcome.key in Experience_Index.user_bucket(_GLOBAL)
+
+
+def test_the_identical_call_twice_updates_and_leaves_one_record(world):
+    first, _, created = write(world, "formalization", "card", "When.")
+    second, pending, _ = write(world, "formalization", "card", "When.", created=created)
+    assert isinstance(first, ES.Saved) and second == ES.Updated(first.key) and pending is None
+    assert stored_names("formalization") == ["card"]
+
+
+def test_a_name_this_agent_created_is_replaced(world):
+    first, _, created = write(world, "formalization", "card", "When.", "First.")
+    second, _, _ = write(world, "formalization", "card", "When.", "Second.", created=created)
+    assert isinstance(second, ES.Updated) and second.key != first.key
+    assert S.Semantic_DB[first.key] is None and S.Semantic_DB[second.key].experience == "Second."
+    assert created == {"card": second.key}
+
+
+def test_a_possible_duplicate_is_refused_then_confirmed_by_its_name(world):
+    a, _, _ = write(world, "formalization", "a", "Same situation.")
+    created: dict = {}
+    refused, pending, _ = write(world, "formalization", "b", "Same situation.", "Other.",
+                                created=created)
+    assert isinstance(refused, ES.Possible_Duplicate)
+    assert [(k, r.name) for k, r in refused.overlap] == [(a.key, "a")]
+    assert pending == ES.Pending_Refusal("b", {"a": {a.key}})
+    assert stored_names("formalization") == ["a"]
+    # Under the rule, another name right after the refusal is checked (§4.3, the
+    # first difference from AoA's adjacency) ...
+    other, still, _ = write(world, "formalization", "c", "Same situation.", "Third.",
+                            created=created, pending=pending)
+    assert isinstance(other, ES.Possible_Duplicate)
+    assert still == ES.Pending_Refusal("c", {"a": {a.key}})
+    # ... and the refused name confirms that its experience is new.
+    confirmed, cleared, _ = write(world, "formalization", "c", "Same situation.", "Third.",
+                                  created=created, pending=still)
+    assert isinstance(confirmed, ES.Saved) and cleared is None
+    assert stored_names("formalization") == ["a", "c"]
+
+
+def test_a_name_the_refusal_showed_is_replaced_at_once(world):
+    a, _, _ = write(world, "formalization", "a", "Same situation.", "Old.")   # another agent's
+    _, pending, created = write(world, "formalization", "b", "Same situation.")
+    improved, cleared, _ = write(world, "formalization", "a", "Same situation.", "Improved.",
+                                 created=created, pending=pending)
+    assert isinstance(improved, ES.Updated) and cleared is None
+    assert S.Semantic_DB[a.key] is None
+    assert stored_names("formalization") == ["a"]
+    assert S.Semantic_DB[improved.key].experience == "Improved."
+
+
+def test_a_target_no_longer_stored_does_not_update(world):
+    """§4.3's fourth difference: another agent replaced the experience this one
+    created; the write is checked, and the refusal shows what took its place."""
+    mine, _, created = write(world, "formalization", "a", "Same situation.", "Mine.")
+    theirs, _, _ = write(world, "formalization", "a", "Same situation.", "Theirs.",
+                         created={"a": mine.key})
+    outcome, pending, _ = write(world, "formalization", "a", "Same situation.", "Mine again.",
+                                created=created)
+    assert isinstance(outcome, ES.Possible_Duplicate)
+    assert [k for k, _ in outcome.overlap] == [theirs.key]
+    assert pending == ES.Pending_Refusal("a", {"a": {theirs.key}})
+
+
+def test_an_experience_of_the_other_category_is_no_overlap(world):
+    write(world, "proof", "p", "Same situation.")
+    outcome, _, _ = write(world, "formalization", "f", "Same situation.")
+    assert isinstance(outcome, ES.Saved)
+    outcome, _, _ = write(world, "proof", "q", "Same situation.", "Other.")
+    assert isinstance(outcome, ES.Possible_Duplicate)
+    assert [r.name for _, r in outcome.overlap] == ["p"]
+
+
+def test_an_identical_stored_experience_is_not_its_own_overlap(world):
+    first, _, _ = write(world, "formalization", "card", "When.")
+    again, pending, _ = write(world, "formalization", "card", "When.")    # state cleared
+    assert again == ES.Saved(first.key) and pending is None
+    assert stored_names("formalization") == ["card"]
+
+
+# --- §4.4: the embedding service failing ------------------------------------------
+
+def test_the_embedding_service_gives_up_with_its_own_class(world, monkeypatch):
+    async def fail(text):
+        raise ConnectionError("down")
+
+    async def no_wait(_):
+        pass
+    monkeypatch.setattr(world.store.emb_provider, "_embed", fail)
+    monkeypatch.setattr(SE.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(SE.Embedding_Provider, "_warn", lambda self, msg: no_wait(msg),
+                        raising=False)
+    with pytest.raises(SE.EmbeddingServiceFailed) as failed:
+        run(world.store.emb_provider.embed(["text"]))
+    assert isinstance(failed.value, RuntimeError)
+    assert str(failed.value) == "Embedding chunk 1/1 failed after 10 retries"
+
+
+def failing(exc):
+    async def embed(*args, **kw):
+        raise exc
+    return embed
+
+
+def test_a_failure_in_the_duplicate_check_writes_nothing(world, monkeypatch):
+    write(world, "formalization", "a", "When a.")
+    monkeypatch.setattr(world.store.emb_provider, "embed",
+                        failing(SE.EmbeddingServiceFailed("gave up")))
+    shown = ES.Pending_Refusal("x", {})
+    outcome, pending, created = write(world, "formalization", "b", "When b.", pending=shown)
+    assert outcome == ES.Embedding_Failed() and pending is shown and created == {}
+    assert stored_names("formalization") == ["a"]
+
+
+def test_a_failure_in_put_experience_still_updates(world, monkeypatch):
+    first, _, created = write(world, "formalization", "card", "When.", "First.")
+    monkeypatch.setattr(world.store, "embed_records", failing(SE.EmbeddingServiceFailed("gave up")))
+    second, _, _ = write(world, "formalization", "card", "When.", "Second.", created=created)
+    assert isinstance(second, ES.Updated)
+    assert stored_names("formalization") == ["card"]
+    assert S.Semantic_DB[second.key].experience == "Second."
+
+
+def test_any_other_failure_escapes(world, monkeypatch):
+    write(world, "formalization", "a", "When a.")
+    monkeypatch.setattr(world.store.emb_provider, "embed", failing(RuntimeError("no API key")))
+    with pytest.raises(RuntimeError, match="no API key"):
+        write(world, "formalization", "b", "When b.")
+
+
+# --- §3.6: removing by hand ----------------------------------------------------------
+
+def use_cli_paths(monkeypatch, cache):  # noqa: F811
+    reset_singletons()          # the CLI opens the store with a plain lmdb.open
+    monkeypatch.setattr(cli, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
+
+
+def system_world(cache):  # noqa: F811
+    """A system DB holding one formalization experience, listed in its index."""
+    key = ES.experience_key("formalization", [], "sys", "When sys.", "Do this.", [])
+    sysdir = mk_system(cache, {key: S.Semantic_DB._encode(exp_record("formalization", "sys", "When sys."))})
+    env = lmdb.open(str(sysdir / "experience_index.lmdb"), map_size=1 << 20)
+    with env.begin(write=True) as txn:
+        txn.put(_GLOBAL, msgpack.packb([key]))
+    env.close()
+    reset_singletons()
+    return key
+
+
+def test_the_listing_shows_both_categories_and_both_layers(world, cache, monkeypatch, capsys):  # noqa: F811
+    sys_key = system_world(cache)
+    p, g, f = store_both(world)
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_experiences(Namespace())
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"{'KEY':<64}  CATEGORY       LAYER        NAME"
+    assert lines[1:] == [f"{f.hex()}  formalization  user         f",
+                         f"{sys_key.hex()}  formalization  system       sys",
+                         f"{g.hex()}  proof          user         g",
+                         f"{p.hex()}  proof          user         p"]
+
+
+def test_the_listing_of_an_empty_database(cache, monkeypatch, capsys):  # noqa: F811
+    S.Semantic_DB[bytes(17)] = S.SemanticRecord(EntityKind.CONSTANT, "c", "t", "C.")
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_experiences(Namespace())
+    assert capsys.readouterr().out == "No experiences in the database.\n"
+
+
+def test_remove_by_the_full_key(world, cache, monkeypatch, capsys):  # noqa: F811
+    _, _, f = store_both(world)
+    path = world.store.path
+    with SE._get_lmdb_env(path).begin() as txn:
+        assert txn.get(f)                                       # its vector
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_remove(Namespace(identifiers=[f.hex().upper()], force=True))
+    out = capsys.readouterr().out
+    assert f"  experience f  (formalization)  [{f.hex()}]" in out
+    assert "installed semantic database" not in out
+    assert out.endswith("Removed 1 experience (with its vector and index entry).\n")
+    reset_singletons()
+    assert S.Semantic_DB[f] is None
+    with SE._get_lmdb_env(path).begin() as txn:
+        assert txn.get(f) == b""                                # tombstoned
+    assert f not in Experience_Index.user_bucket(_GLOBAL)
+    assert run(world.store._experience_hits([], "ctxt", "formalization")) == {}
+
+
+def test_remove_a_theory_and_experiences_together(world, cache, monkeypatch, capsys):  # noqa: F811
+    from layered_db import reg, write_user_registry
+    p, g, f = store_both(world)
+    write_user_registry({A_HASH: reg("Tst.A", 1)})
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_remove(Namespace(identifiers=["Tst.A", f.hex(), g.hex()], force=True))
+    out = capsys.readouterr().out
+    assert out.endswith("Removed 1 theory and 2 experiences "
+                        "(3 records, with their vectors and index entries).\n")
+    reset_singletons()
+    assert [S.Semantic_DB[k] for k in (p, g, f)] == [None, None, None]
+
+
+def test_remove_an_experience_of_the_system_layer(world, cache, monkeypatch, capsys):  # noqa: F811
+    sys_key = system_world(cache)
+    assert run(world.store._experience_hits([], "ctxt", "formalization")) == {sys_key: 1.0}
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_remove(Namespace(identifiers=[sys_key.hex()], force=True))
+    out = capsys.readouterr().out
+    assert "Some of these records come from the installed semantic database.\n" in out
+    reset_singletons()
+    assert run(world.store._experience_hits([], "ctxt", "formalization")) == {}
+
+
+def test_a_full_key_of_no_experience_is_refused(world, cache, monkeypatch, capsys):  # noqa: F811
+    p, _, _ = store_both(world)
+    use_cli_paths(monkeypatch, cache)
+    missing = "ab" * 32
+    with pytest.raises(SystemExit):
+        cli.cmd_remove(Namespace(identifiers=[missing], force=True))
+    assert capsys.readouterr().err == (
+        f"Error: '{missing}' does not match any experience in the database.\n")
+    reset_singletons()
+    assert S.Semantic_DB[p] is not None
+
+
+def test_orphans_skips_a_global_experience(world, cache, monkeypatch, capsys):  # noqa: F811
+    store_both(world)
+    from layered_db import reg, write_user_registry
+    write_user_registry({A_HASH: reg("Tst.A", 1)})
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_orphans(Namespace(system=False, limit=10))
+    assert "No orphans" in capsys.readouterr().out
