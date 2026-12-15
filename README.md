@@ -30,7 +30,7 @@ In either case `isabelle-semantics status` shows what is installed.
 
 ### 3.1 The embeddings of the AFP
 
-The embeddings of the AFP's entities are not included. A search computes those that it needs and does not find, through your embedding API, and keeps them. So the first search in a context that loads AFP theories takes longer: less than a minute for most AFP sessions, about 15 minutes for the largest ones. An update of the prebuilt database deletes the embeddings computed from its texts, so the first search after it takes longer again.
+The embeddings of the AFP's entities are not included. A search computes those that it needs and does not find, through your embedding API, and keeps them. So the first search in a context that loads AFP theories takes longer: about a minute for most AFP sessions, about 12 minutes for the largest one. An update of the prebuilt database deletes the embeddings computed from its texts, so the first search after it takes longer again.
 
 To have them all from the start (about 9 GB to download, 17 GB on disk), install them as well:
 ```bash
