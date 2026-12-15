@@ -533,7 +533,7 @@ ML \<open>
    is answered as the literal lookup answers it, which itself is unchanged.  The literal
    answer comes from the cut of the file on disk in a batch build, from the live node under
    an editor, and for HOL's facts from the export DB (D7, D8); it is paired in the cut of
-   the file on disk. *)
+   the text it came from. *)
 local
   fun check msg b = if b then () else error ("Command_At_Position_Test (declaring): " ^ msg)
   val context = Context.Proof \<^context>
@@ -591,7 +591,7 @@ local
     src (literal qed_outer) = SOME "qed")
 
   (* D7: facts noted in a goal's after_qed sit at its concluding command: answered by the
-     export DB, paired in the cut of Product_Type.thy on disk *)
+     export DB, paired in the cut of the export DB's text of Product_Type.thy *)
   val bool_expand = fact_pos \<^unchecked_name>\<open>Product_Type.bool.expand\<close>
   val prod_expand = fact_pos \<^unchecked_name>\<open>Product_Type.prod.expand\<close>
   val bool_goal = "free_constructors (discs_sels) case_bool for True | False"
@@ -644,27 +644,99 @@ local
         check "D10 the literal lookup keeps the qed" (src (literal (pos "qed")) = SOME "qed")
       end)
 
-  (* D12: what the declaring lookup does with an answer of the literal lookup.  An ordinary
-     one is kept without reading the file; a concluding one is paired only with a
-     concluding command of the same start and source in the file's cut, and kept
-     otherwise. *)
-  val answer_text =
-    "theory CAP_Answer\n  imports Main\nbegin\n\nlemma cap_a: \"True\"\n  by simp\n\nend\n"
-  val reads = Unsynchronized.ref 0
-  val of_answer =
-    PIDE_State.declaring_command_of_answer context "/nonexistent/CAP_Answer.thy"
-      (fn () => (reads := ! reads + 1; answer_text))
-  fun answer needle source =
-    let val s = offset_in answer_text [needle] in (source, s, s + size source) end
-  val lemma_answer = answer "lemma cap_a" "lemma cap_a: \"True\""
-  val _ = check "D12 an ordinary answer is kept, the file not read"
-    (of_answer lemma_answer = lemma_answer andalso ! reads = 0)
-  val _ = check "D12 a concluding answer is paired"
-    (of_answer (answer "by simp" "by simp") = lemma_answer andalso ! reads = 1)
-  val edited = answer "by simp" "by auto"
-  val _ = check "D12 another source at that start is kept" (of_answer edited = edited)
-  val _ = check "D12 no concluding command at that start: kept"
-    (of_answer ("by simp", 3, 10) = ("by simp", 3, 10))
+  (* D12: the production lookups (lookups_with) with their two Scala calls injected:
+     `command_at` answers as live PIDE would, from a text `answered` written to a file of its
+     own, and `source_of` gives a text `held` and counts its calls.  The disk holds another
+     text, `flat`, where nested's `by simp` also starts but concludes the lemma: nothing may
+     be paired in it. *)
+  val header = "theory CAP_Answer\n  imports Main\nbegin\n\n"
+  val inner = "\nproof -\n  have \"True\" "
+  val flat =
+    header ^ "lemma cap_s: \"True\"" ^ implode (replicate (size inner) " ") ^ "by simp\n\nend\n"
+  val nested =
+    header ^ "lemma cap_s: \"True\"" ^ inner ^ "by simp\n  then show ?thesis .\nqed\n\nend\n"
+  val _ =
+    Isabelle_System.with_tmp_dir "cap_d12" (fn dir =>
+      let
+        val disk = Path.append dir (Path.basic \<^unchecked_name>\<open>CAP_Answer.thy\<close>)
+        val _ = File.write disk flat
+        val d12_file = File.platform_path disk
+        val answered_file =
+          Path.append dir (Path.basic \<^unchecked_name>\<open>CAP_Answered.thy\<close>)
+        val source_calls = Unsynchronized.ref 0
+        (* the lookups when live PIDE answers from `answered` and holds `held` *)
+        fun lookups answered held =
+          let
+            val _ = File.write answered_file answered
+            val spans =
+              PIDE_State.command_spans_of_file context (File.platform_path answered_file)
+          in
+            PIDE_State.lookups_with
+              {command_at = fn _ => fn offset =>
+                 List.find (fn (_, s, e) => offset >= s andalso offset < e) spans,
+               source_of = fn _ => (source_calls := ! source_calls + 1; held)}
+          end
+        fun pos text needles = Position.make0 0 (offset_in text needles) 0 "" d12_file ""
+        (* the answers at `needles` in `text`, and the calls of source_of they made *)
+        fun run lookup text needless =
+          let
+            val l = lookups text text
+            val _ = source_calls := 0
+            val r = lookup l context (map (pos text) needless)
+          in (r, ! source_calls) end
+        fun literal_in text needles = the_single (#1 (run #literal text [needles]))
+        fun declaring_in text needles = the_single (#1 (run #declaring text [needles]))
+        fun pairs msg text at goal =
+          check (msg ^ ": " ^ \<^make_string> (declaring_in text at))
+            (is_some (literal_in text goal) andalso declaring_in text at = literal_in text goal)
+        (* live PIDE answered from one text and holds another when source_of reads it *)
+        fun declaring_between answered held needles =
+          the_single (#declaring (lookups answered held) context [pos answered needles])
+
+        val _ = check "D12 the disk would pair nested's by simp with the lemma"
+          (src (declaring (pos nested ["by simp"])) = SOME "lemma cap_s: \"True\"")
+        val _ = pairs "D12 the goal in the live text, not the one the disk pairs" nested
+          ["by simp"] ["have"]
+        val answer_text = header ^ "lemma cap_a: \"True\"\n  by simp\n\nend\n"
+        val _ = check "D12 an ordinary answer is kept, the text not fetched"
+          (run #declaring answer_text [["lemma cap_a"]] =
+            ([literal_in answer_text ["lemma cap_a"]], 0))
+        val _ = check "D12 the literal lookup fetches no text"
+          (#2 (run #literal answer_text [["by simp"]]) = 0)
+        val _ = pairs "D12 a concluding answer is paired in its text" answer_text ["by simp"]
+          ["lemma cap_a"]
+        val _ = check "D12 one fetch per file per call"
+          (#2 (run #declaring answer_text [["by simp"], ["by simp"]]) = 1)
+        val longer =
+          header ^ "text \<open>more before\<close>\n\nlemma cap_a: \"True\"\n  by simp\n\nend\n"
+        val _ = pairs "D12 symbols before the goal are counted" longer ["by simp"] ["lemma cap_a"]
+        val with_symbol =
+          header ^ "lemma cap_y: \<open>True\<close>\n  by (rule \<open>TrueI\<close>)\n\nend\n"
+        val goal_y =
+          SOME ("lemma cap_y: \<open>True\<close>", offset_in with_symbol ["lemma cap_y"],
+            offset_in with_symbol ["lemma cap_y"] + 19)
+        val _ = pairs "D12 a goal and a concluding command that hold symbols" with_symbol
+          ["by (rule"] ["lemma cap_y"]
+        val _ = check "D12 the symbol-counted goal"
+          (declaring_in with_symbol ["by (rule"] = goal_y)
+        (* a decoded node: live PIDE answers with raw glyphs, source_of gives the encoded text *)
+        val raw_by = "by (rule \226\128\185TrueI\226\128\186)"
+        val raw_at = offset_in with_symbol ["by (rule"]
+        val raw_answer = (raw_by, raw_at, raw_at + length (Symbol.explode raw_by))
+        val raw_lookups =
+          PIDE_State.lookups_with
+            {command_at = fn _ => fn _ => SOME raw_answer, source_of = fn _ => with_symbol}
+        val _ = check "D12 a raw-glyph answer is paired in the encoded text"
+          (#declaring raw_lookups context [pos with_symbol ["by (rule"]] = [goal_y])
+        val with_oops =
+          header ^ "lemma cap_o: \"True\"\nproof -\n  have \"True\" by simp\n  oops\n\nend\n"
+        val _ = check "D12 in a proof ended by oops: kept"
+          (declaring_in with_oops ["have", "by simp"] = literal_in with_oops ["have", "by simp"])
+        val _ = check "D12 an edit between the two Scala calls: the pairing misses, kept"
+          (declaring_between nested answer_text ["by simp"] = literal_in nested ["by simp"])
+        val _ = check "D12 the text gone between the two Scala calls: kept, nothing raised"
+          (declaring_between answer_text "" ["by simp"] = literal_in answer_text ["by simp"])
+      in () end)
 
   (* D11: the Python wrapper, through the per-call callback *)
   val py =

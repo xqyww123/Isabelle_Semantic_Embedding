@@ -7,6 +7,7 @@ Scala functions for accessing PIDE document state from ML:
   - Go-to-definition: resolve entity reference at a position to its definition position
   - Hover message: extract tooltip information at a position
   - Command at position: retrieve source code of the command at a given position
+  - Source of file: the text the command at position is read from, symbol-encoded
   - Command id at position: the live node's own name and the command's id
 The position queries answer from the live PIDE node holding the file (PIDE_Query.live_node:
 a node PIDE parsed, found by its name or as the same file), else, when there is no live
@@ -525,6 +526,31 @@ object Command_At_Position extends Scala.Fun("pide_state.command_at_position", t
 }
 
 
+/* The text Command_At_Position answers `file_path` from, by the same route: the live node's
+   source (an editor may hold it decoded), or the theory source the build-time snapshot was
+   read with (Build.read_theory: the source file stored in the session DB); "" for neither.
+   Symbol-encoded: ML's outer syntax lexes only that form; symbol offsets agree in either. */
+object Source_Of_File extends Scala.Fun("pide_state.source_of_file", thread = true)
+  with Scala.Single_Fun
+{
+  val here = Scala_Project.here
+
+  override def invoke(session: Session, args: List[Bytes]): List[Bytes] = {
+    val file_path = XML.Decode.string(YXML.parse_body(YXML.Source(args.head.text)))
+
+    val version = session.get_state().recent_finished.version.get_finished
+
+    val result =
+      PIDE_Query.live_or_db(session.resources, version.nodes, file_path)(
+        name => version.nodes(name).source,
+        DB_Snapshots.get_snapshot(session, file_path)
+          .flatMap(_.snippet_commands.headOption).map(_.source).getOrElse(""))
+
+    List(Bytes(YXML.string_of_body(XML.Encode.string(Symbol.encode(result)))))
+  }
+}
+
+
 object Get_Session_Databases extends Scala.Fun("pide_state.get_session_databases", thread = true)
   with Scala.Single_Fun
 {
@@ -574,5 +600,5 @@ object Command_ID_At_Position extends Scala.Fun("pide_state.command_id_at_positi
 
 class PIDE_State_Functions extends Scala.Functions(
   Save_Thy_Files, Resolve_Positions, Goto_Definition, Hover_Message,
-  Entity_At_Position, Command_At_Position, Get_Session_Databases,
+  Entity_At_Position, Command_At_Position, Source_Of_File, Get_Session_Databases,
   Command_ID_At_Position)

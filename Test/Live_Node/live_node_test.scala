@@ -1,8 +1,9 @@
 /*  Unit test of PIDE_Query.live_node, same_file, node_path and live_or_db, the Scala
-    live-node lookup (Isabelle2026 port).  No PIDE session: a hand-built Document.Nodes and a
-    stub Resources.  Fixture files are made at run time in a fresh temporary directory under
-    USER_HOME, removed afterwards, so that one node can carry the folded name a Headless
-    session gives ("~/...").  Run:
+    live-node lookup (Isabelle2026 port), and of Source_Of_File's symbol encoding of a node's
+    text.  No PIDE session: a hand-built Document.Nodes and a stub Resources or Session.
+    Fixture files are made at run time in a fresh temporary directory under USER_HOME,
+    removed afterwards, so that one node can carry the folded name a Headless session gives
+    ("~/...").  Run:
 
       isabelle scala Test/Live_Node/live_node_test.scala
 
@@ -10,7 +11,7 @@
 */
 
 import isabelle._
-import isabelle.semantic_embedding.PIDE_Query
+import isabelle.semantic_embedding.{PIDE_Query, Source_Of_File}
 
 import java.nio.file.{Files, Path => JPath}
 
@@ -81,6 +82,29 @@ object Live_Node_Test {
       check("U-route: a file with no live node gets the database's answer",
         route(nodes(its), expanded) == "db" && db_calls == 1)
     }
+
+    // Source_Of_File on one hand-built node holding `source`, through a stub Session
+    def source_of(source: String): String = {
+      val name = Document.Node.Name("/nonexistent/live_node_test/A.thy")
+      val node = Document.Node.empty.update_commands(
+        Linear_Set(Command.unparsed(source, node_name = name)))
+      val version = Document.Version.make(Document.Nodes.empty + (name -> node))
+      val state = Document.State.init.continue_history(
+        Future.value(Document.Version.init), Nil, Future.value(version))
+      val session = new Session {
+        override def session_options: Options = Options.init()
+        override def interactive: Boolean = false
+        override def resources: Resources = Resources.bootstrap
+        override def get_state(): Document.State = state
+      }
+      XML.Decode.string(YXML.parse_body(YXML.Source(Source_Of_File.invoke(session,
+        List(Bytes(YXML.string_of_body(XML.Encode.string(name.node))))).head.text)))
+    }
+    val text = "lemma a: \\<open>P \\<longrightarrow> P\\<close>\n  by (rule \\<open>r\\<close>)\n"
+    check("U-source: an encoded node's text as it is", source_of(text) == text)
+    // a decoded node, as an editor holds it (jEdit, VSCode)
+    check("U-source: a decoded node's text comes back symbol-encoded",
+      Symbol.decode(text) != text && source_of(Symbol.decode(text)) == text)
     if (failures > 0) { println(failures.toString + " FAILED"); sys.exit(1) }
     else println("Live_Node_Test: all checks passed")
   }

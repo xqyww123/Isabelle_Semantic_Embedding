@@ -5,17 +5,19 @@ the design review's T5).
 It builds a fixture tree at run time -- a theory under a plain absolute directory, one
 reached through a directory symlink, a hard link, a theory under USER_HOME (whose node a
 Headless session names in folded form, "~/..."), an alias with another file name and a
-directory named "it's" -- generates a theory that imports the fixtures and runs
-Test/Live_Node/live_node_checks.ML, and loads it through an Isabelle server session on
-the Semantic_Embedding heap.  Every fixture theory is then a live PIDE node.
+directory named "it's", a theory with a structured proof that the checks rewrite on disk
+-- generates a theory that imports the fixtures and runs Test/Live_Node/live_node_checks.ML,
+and loads it through an Isabelle server session on the HOL heap, where this component and
+its sessions load from source (include_sessions).  Every fixture theory is then a live PIDE
+node.
 
     python3 Test/test_live_node_headless.py WORK_DIR
 
 WORK_DIR is a parent directory: the run creates a fresh directory in it and another
 under USER_HOME, and removes only those two.  It needs `isabelle` (Isabelle2026, with
-this component and its built jar) on PATH and the Semantic_Embedding heap built; it
-aborts if starting the session would build.  It stops only the server it started.  Exit
-0 iff the theory loads with no error and the checks report success.
+this component and its built jar) on PATH and the HOL heap built; it aborts if starting
+the session would build.  It stops only the server it started.  Exit 0 iff the theory
+loads with no error and the checks report success.
 """
 
 import json
@@ -49,9 +51,19 @@ def theory(name: str, const: str) -> str:
             f"definition {const} :: nat where \"{const} = 1\"\n\nend\n")
 
 
+def proof_theory() -> str:
+    # named symbols before a structured proof; the checks rewrite this file after loading
+    stmt = "\\<open>(1::nat) = 1\\<close>"
+    return ("theory LN_Proof\n  imports Main\nbegin\n\n"
+            "text \\<open>\\<alpha> \\<beta>\\<close>\n\n"
+            f"lemma ln_proof: {stmt}\nproof -\n"
+            f"  have ln_proof_inner: {stmt} by simp\n"
+            "  show ?thesis by (rule ln_proof_inner)\nqed\n\nend\n")
+
+
 def fixtures(work: str, home_dir: str, home_rel: str):
     """The fixture tree in the fresh directories `work` and `home_dir` (USER_HOME/home_rel);
-    returns (targets, bads) for Live_Node_Checks.run."""
+    returns (targets, bads, proof_file) for Live_Node_Checks.run."""
     abs_thy = os.path.join(work, "abs", "LN_Abs.thy")
     write(abs_thy, theory("LN_Abs", "ln_abs"))
     os.symlink(os.path.join(work, "abs"), os.path.join(work, "absalias"))
@@ -63,6 +75,8 @@ def fixtures(work: str, home_dir: str, home_rel: str):
     os.makedirs(os.path.join(work, "other"))
     os.symlink(abs_thy, os.path.join(work, "other", "Other.thy"))
     write(os.path.join(work, "it's", "LN_Abs.thy"), theory("LN_Abs", "ln_abs"))
+    proof_file = os.path.join(work, "proof", "LN_Proof.thy")
+    write(proof_file, proof_theory())
 
     targets = [
         ("LN_Abs.ln_abs",
@@ -79,7 +93,7 @@ def fixtures(work: str, home_dir: str, home_rel: str):
     bads = [os.path.join(work, "nowhere", "LN_Abs.thy"), os.path.join(work, "other", "Other.thy"),
             os.path.join(work, "it's", "LN_Abs.thy"), "$LN_UNDEFINED/LN_Abs.thy",
             "C:\\x\\LN_Abs.thy"]
-    return targets, bads
+    return targets, bads, proof_file
 
 
 def ml_string(s: str) -> str:
@@ -100,16 +114,17 @@ def main() -> int:
 
 
 def run(work: str, home_dir: str, home_rel: str) -> int:
-    targets, bads = fixtures(work, home_dir, home_rel)
+    targets, bads, proof_file = fixtures(work, home_dir, home_rel)
     ml_targets = "[" + ", ".join(
         f"({ml_string(c)}, [{', '.join(ml_string(s) for s in ss)}])" for c, ss in targets) + "]"
     ml_bads = "[" + ", ".join(ml_string(b) for b in bads) + "]"
     write(os.path.join(work, "Live_Node_Test.thy"),
           "theory Live_Node_Test\n"
           "  imports Semantic_Embedding.Semantic_Embedding \"abs/LN_Abs\" \"link/LN_Link\"\n"
-          f"    \"~/{home_rel}/LN_Home\"\nbegin\n\n"
+          f"    \"~/{home_rel}/LN_Home\" \"proof/LN_Proof\"\nbegin\n\n"
           f"ML_file \\<open>{CHECKS}\\<close>\n\n"
-          f"ML \\<open>Live_Node_Checks.run \\<^context> {ml_targets} {ml_bads}\\<close>\n\nend\n")
+          f"ML \\<open>Live_Node_Checks.run \\<^context> {ml_targets} {ml_bads} "
+          f"{ml_string(proof_file)}\\<close>\n\nend\n")
 
     # our own server, stopped by the client's shutdown below (and killed only if it lingers)
     server = subprocess.Popen(["isabelle", "server", "-n", "live_node_h"], stdout=subprocess.PIPE,
@@ -131,8 +146,9 @@ def run(work: str, home_dir: str, home_rel: str) -> int:
             line = cl.stdout.readline()
             if not line:
                 break
-            # LIVE_NODE_ALLOW_BUILD=1 lets session_start build the heap (a mutant of the ML
-            # sources needs that); otherwise a build is a surprise and aborts the run
+            # this component loads from source on the HOL heap, so a mutant of the ML sources
+            # needs no build; LIVE_NODE_ALLOW_BUILD=1 still lets session_start build an
+            # out-of-date HOL; otherwise a build is a surprise and aborts the run
             if (line.startswith("NOTE") and ("Running " in line or "Building " in line)
                     and os.environ.get("LIVE_NODE_ALLOW_BUILD") != "1"):
                 print("ABORT: session_start would build:", line.strip()[:400], flush=True)
@@ -147,7 +163,8 @@ def run(work: str, home_dir: str, home_rel: str) -> int:
     done = lambda l: l.startswith("FINISHED") or l.startswith("FAILED")
     ok = False
     try:
-        send('session_start {"session": "Semantic_Embedding"}')
+        send('session_start {"session": "HOL", "include_sessions": '
+             '["Semantic_Embedding", "Isabelle_RPC", "Performant_Isabelle_ML"]}')
         line = until(done)
         if line.startswith("FAILED"):
             print(line, flush=True)

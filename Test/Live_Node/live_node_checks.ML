@@ -5,7 +5,8 @@
     every spelling of its file must find that node by the node's own name (H1), give the
     live context there (H2), and answer the raw Scala position queries as the node name does
     (H3); declaring_commands gives its definition (T5).  Odd paths answer nothing and raise
-    nothing (H5).  A failure raises an error, which the driver reports.
+    nothing (H5).  A fixture rewritten on disk after loading: the declaring lookup pairs in
+    the node's text (N).  A failure raises an error, which the driver reports.
 *)
 
 structure Live_Node_Checks =
@@ -66,8 +67,37 @@ fun nothing bad =
    check ("H5 hover " ^ quote bad) (raw_hover bad 1 = "");
    check ("H5 goto " ^ quote bad) (raw_goto bad 1 = ("", (0, (0, 0)))))
 
-fun run ctxt targets bads =
-  (List.app (target ctxt) targets; List.app nothing bads;
+(* N: a proof fixture rewritten on disk after loading, so the disk no longer matches the
+   node: a concluding command is paired in the node's text *)
+fun follows_node ctxt file =
+  let
+    val context = Context.Proof ctxt
+    val path = Path.explode file
+    val text = File.read path
+    fun split needle =
+      let val (before, rest) = Substring.position needle (Substring.full text)
+      in if Substring.isEmpty rest then error ("no " ^ quote needle) else (before, rest) end
+    fun at needle =
+      Position.make0 0 (length (Symbol.explode (Substring.string (#1 (split needle)))) + 1) 0 ""
+        file ""
+    val literal = PIDE_State.command_at_position context
+    val declaring = PIDE_State.declaring_command_at_position context
+    val (before_lemma, from_lemma) = split "lemma "
+    val _ =
+      File.write path (Substring.string before_lemma ^ "text \<open>rewritten on disk\<close>\n\n" ^
+        Substring.string from_lemma)
+    fun gives msg pos goal =
+      check (msg ^ ": " ^ \<^make_string> (declaring pos))
+        (is_some (literal goal) andalso declaring pos = literal goal)
+  in
+    check ("N the node answers the inner by: " ^ \<^make_string> (literal (at "by simp")))
+      (case literal (at "by simp") of SOME (s, _, _) => String.isPrefix "by simp" s | NONE => false);
+    gives "N an inner by gives its have" (at "by simp") (at "have ");
+    gives "N the final qed gives the lemma" (at "qed") (at "lemma ")
+  end
+
+fun run ctxt targets bads proof_file =
+  (List.app (target ctxt) targets; List.app nothing bads; follows_node ctxt proof_file;
    writeln "Live_Node_Checks: all checks passed")
 
 end
