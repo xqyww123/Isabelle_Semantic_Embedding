@@ -88,9 +88,10 @@ build:
 
 requirements:
   run:
-    # The first library on Isabelle2026, the generation this payload is built
-    # for (owner, 2026-12-13); an Isabelle2025-2 install keeps the previous
-    # package.  The layered read facade itself dates from 0.3.0.
+    # (Superseded floor, kept for the record: >=0.6.0 was the first library on
+    # Isabelle2026, the generation this payload is built for (owner, 2026-12-13);
+    # an Isabelle2025-2 install keeps the previous package.  The layered read
+    # facade itself dates from 0.3.0.)
     # >=0.7.0, not >=0.6.0: snapshot format "3" -- the key scheme that counts sort
     # classes, and the record's 17th field experience_category, which an older
     # library drops (snapshot_sync.SCHEMA_VERSION); 0.6.0 refuses the payload.
@@ -101,7 +102,7 @@ requirements:
     # NOT a dependency (the data is useful without the agent) — but IF
     # isabelle-minilang is installed it must be >=0.6.0: older minilang
     # imports the embedding library's deleted r2_sync module on every
-    # `by aoa`, and the >=0.3.0 floor above would upgrade the library out
+    # `by aoa`, and the floor above would upgrade the library out
     # from under it (2026-07-26 round-2 review, critical).
     - isabelle-minilang >=0.6.0
 

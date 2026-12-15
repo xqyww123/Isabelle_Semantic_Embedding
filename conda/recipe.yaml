@@ -341,8 +341,10 @@ requirements:
     # semantic_interpretation_app.ML), which isabelle-rpc has only from 0.6.0, where
     # Theory_Hash moved to Performant_Isabelle_ML.)
     #
-    # >=0.7.0, not >=0.6.0: experience_store.write_experience unpacks the pair that the
-    # callback Experience.constituents answers from 0.7.0; 0.6.0 answers a bare list.
+    # >=0.7.0, not >=0.6.0: from 0.7.0 Universal_Key counts the theories of a statement's
+    # sort classes, the key scheme of snapshot format "3"; and
+    # experience_store.write_experience unpacks the pair that the callback
+    # Experience.constituents answers from 0.7.0, where 0.6.0 answers a bare list.
     - isabelle-rpc >=0.7.0
     # The performant-ml series this session is built and tested against: moved from
     # 0.1.x to 0.2.x with 0.5.0, together with isabelle-rpc (same reason there: a 0.1.x
@@ -351,17 +353,18 @@ requirements:
     # Theory.resolve_theory (interpret_command.ML, semantic_store.ML), new in 0.3.0.
     - isabelle-performant-ml >=0.3.0,<0.4.0
     #
-    # The fourteen pyproject dependencies under their CONDA names.  TWO differ from PyPI,
-    # and in both cases the WRONG name resolves and installs green:
+    # The other pyproject dependencies under their CONDA names.  THREE differ from PyPI,
+    # and in each case the WRONG name resolves and installs green:
     #
     #   msgpack -> msgpack-python   (conda-forge has NO package called `msgpack`)
     #   lmdb    -> python-lmdb      (conda-forge `lmdb` is the C LIBRARY, 0.9.x -- it
     #                                installs green and dies at `import lmdb`.  This exact
     #                                mistake already shipped a broken package in this
     #                                project; see isabelle-rpc's recipe.)
+    #   xxhash  -> python-xxhash    (conda-forge `xxhash` is the C LIBRARY)
     #
     # And `zstandard` is CORRECT as it stands -- there is no `python-zstandard` on
-    # conda-forge.  Do not "fix" it by analogy with the two above.
+    # conda-forge.  Do not "fix" it by analogy with the ones above.
     - msgpack-python
     - python-lmdb >=2.1.1   # floor, not a pin: 2.1.0 raised a FALSE MDB_CORRUPTED on
                             # values larger than a page (py-lmdb #431)
@@ -389,6 +392,13 @@ requirements:
     - pyyaml
     - filelock
     - zstandard
+    - python-xxhash
+  # rattler-build's name for conda-build's `run_constrained`.
+  run_constraints:
+    # NOT a dependency (the data package is optional) -- but IF isabelle-semantic-data is
+    # installed it must be newer than 2026.12.13.1540, the last payload of snapshot format
+    # "2", whose keys this library no longer computes: it would ignore that payload.
+    - isabelle-semantic-data >2026.12.13.1540
 
 tests:
   - python:
@@ -424,7 +434,7 @@ tests:
       # transformers is a declared dependency imported lazily at its use sites, so
       # nothing else here would notice if its conda name were wrong.
       - python -c "import Isabelle_Semantic_Embedding.semantic_embedding, Isabelle_Semantic_Embedding.snapshot_sync, Isabelle_Semantic_Embedding.experience_index, Isabelle_Semantic_Embedding.premise_selection; print('all package modules import')"
-      - python -c "import transformers, zstandard, filelock, platformdirs, diskcache, msgpack, lmdb, rocksdict, httpx, numpy, yaml, claude_agent_sdk; print('all declared dependencies import')"
+      - python -c "import transformers, zstandard, filelock, platformdirs, diskcache, msgpack, lmdb, rocksdict, httpx, numpy, yaml, claude_agent_sdk, xxhash; print('all declared dependencies import')"
       # The console script must be on PATH -- `isabelle-semantics pull` is the documented
       # way to fetch the semantic DB, and until 0.1.1 it was not runnable after an install.
       - isabelle-semantics --help
