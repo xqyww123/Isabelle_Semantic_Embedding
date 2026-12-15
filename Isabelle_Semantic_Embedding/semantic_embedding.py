@@ -274,6 +274,13 @@ class HTTP_Provider(ABC):
         return ""
 
 
+class EmbeddingServiceFailed(RuntimeError):
+    """The embedding service still failed after every retry.  A caller that can
+    answer the failure as an outcome catches this class (put_experience,
+    write_experience); every other exception of an embedding call, a missing API
+    key included, escapes them."""
+
+
 class EmbedResult(NamedTuple):
     """Result of an embedding call: vectors + total tokens used."""
     vectors: np.ndarray
@@ -396,7 +403,7 @@ class Embedding_Provider(HTTP_Provider):
                                          + self._http_error_hint(e))
                     await asyncio.sleep(2 ** attempt)
             else:
-                raise RuntimeError(
+                raise EmbeddingServiceFailed(
                     f"Embedding chunk {ci // chunk_size + 1}/{total_chunks} "
                     f"failed after 10 retries") from last_err
             total_tokens += embed_result.total_tokens

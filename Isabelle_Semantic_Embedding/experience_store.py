@@ -5,26 +5,34 @@ experience lives in: its record (``Semantic_DB``), its per-model vectors
 
 An experience is ONE logical entity spread over these three.  Keeping the ordering
 (embed-first) and the multi-store fan-out here -- not inlined in AoA's write_memory
-handler -- is what the layering refactor buys.  These functions need no connection:
-embedding uses the store's bound (model, provider); the two indexes are process-wide
-singletons.  Text is produced only by ``document_text_of`` (via ``embed_records``),
-so write and any later re-embed are byte-identical by construction.
+handler -- is what the layering refactor buys.  ``put_experience`` and
+``delete_experience`` need no connection: embedding uses the store's bound (model,
+provider); the two indexes are process-wide singletons.  Text is produced only by
+``document_text_of`` (via ``embed_records``), so write and any later re-embed are
+byte-identical by construction.
+
+``write_experience`` is the one entry point by which a host's tool writes an
+experience of either category (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §4).
 
 See ``Isa-Mini/AoA/docs/EXPERIENCE_MEMORY.md``.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from .semantics import Semantic_DB
-from .semantic_embedding import invalidate_vectors
+from Isabelle_RPC_Host.universal_key import EntityKind
+
+from .semantics import Semantic_DB, SemanticRecord, ExperienceCategory, experience_category_of
+from .semantic_embedding import EmbeddingServiceFailed, invalidate_vectors
 from .experience_index import Experience_Index
 from .document_text import document_text_of
 
 if TYPE_CHECKING:
+    from Isabelle_RPC_Host import Connection
     from Isabelle_RPC_Host.universal_key import universal_key
-    from .semantics import Semantic_Vector_Store, SemanticRecord
+    from .semantics import Semantic_Vector_Store
 
 
 async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
@@ -58,19 +66,27 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
     Text comes from ``document_text_of`` inside ``embed_records``, i.e.
     reconstructed from ``rec`` itself.
 
+    The embedding service failing after its retries (``EmbeddingServiceFailed``)
+    is absorbed: the record and the index are written, and the next search embeds
+    the experience (``_auto_embed``).  Every other exception of the embed escapes.
+
     Raises ValueError when ``rec`` has no embeddable document text (no
-    interpretation, or no ``goal_patterns``).  Kept from the embed-first design,
-    and still right under the new order: a record that can NEVER be embedded is a
-    different case from one whose embedding is merely pending, and should still
-    be refused.  (Do NOT test embed_records' return value instead: that is a
-    token count, and a provider may legitimately report 0.)"""
+    interpretation, or a proof experience with no ``goal_patterns``).  Kept from
+    the embed-first design, and still right under the new order: a record that
+    can NEVER be embedded is a different case from one whose embedding is merely
+    pending, and should still be refused.  (Do NOT test embed_records' return
+    value instead: that is a token count, and a provider may legitimately report
+    0.)"""
     if document_text_of(rec) is None:
         raise ValueError(
             f"refusing to store experience {rec.name!r}: it has no embeddable document "
-            f"text (no interpretation, or no goal_patterns)")
+            f"text (no interpretation, or a proof experience with no goal_patterns)")
     Semantic_DB[key] = rec
     Experience_Index.add(key, [h for _, h in (rec.theory_constituents or [])])
-    await store.embed_records([(key, rec)], force=True)
+    try:
+        await store.embed_records([(key, rec)], force=True)
+    except EmbeddingServiceFailed:
+        pass
 
 
 def delete_experience(key: 'universal_key') -> None:
@@ -107,3 +123,176 @@ def delete_experience(key: 'universal_key') -> None:
     invalidate_vectors([key])
     # 3. the authoritative content dies last
     Semantic_DB.delete(key)
+
+
+# --- writing (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §4) ---
+
+# Cosine above which a stored experience is a possible duplicate of a new one, and
+# how many nearest neighbours the check fetches.
+DUPLICATE_THRESHOLD = 0.7
+_DUPLICATE_K = 5
+
+
+@dataclass(frozen=True)
+class Pending_Refusal:
+    """A write refused as a possible duplicate, until the next store: the name
+    refused, and the experiences shown, name -> keys (§4.3)."""
+    name: str
+    shown: 'dict[str, set[universal_key]]'
+
+
+@dataclass(frozen=True)
+class Saved:
+    key: 'universal_key'
+
+
+@dataclass(frozen=True)
+class Updated:
+    """Saved, replacing the experiences stored before under its name."""
+    key: 'universal_key'
+
+
+@dataclass(frozen=True)
+class Possible_Duplicate:
+    """Refused: these stored experiences of its category overlap with it."""
+    overlap: 'list[tuple[universal_key, SemanticRecord]]'
+
+
+@dataclass(frozen=True)
+class Empty_Field:
+    """Refused: the field "name", "when_to_use", "experience" or (proof)
+    "patterns" is empty."""
+    field: str
+
+
+@dataclass(frozen=True)
+class Unreadable_Patterns:
+    """Refused: Isabelle's message for each pattern it cannot read."""
+    messages: 'list[str]'
+
+
+@dataclass(frozen=True)
+class Embedding_Failed:
+    """Refused: the embedding service failed in the duplicate check; nothing
+    was written."""
+
+
+type Write_Outcome = (Saved | Updated | Possible_Duplicate | Empty_Field
+                      | Unreadable_Patterns | Embedding_Failed)
+
+
+def experience_key(category: ExperienceCategory, constituents: 'list[tuple[str, bytes]]',
+                   name: str, when_to_use: str, experience: str,
+                   patterns: 'list[str]') -> 'universal_key':
+    """The content-addressed key: the XOR of the constituent theory hashes (zero for
+    none), the tag of EXPERIENCE, 15 bytes of xxh128 over the texts with their
+    whitespace normalised.  A formalization experience hashes the word
+    ``formalization`` first, which keeps it apart from a proof experience with
+    the same texts (§3.2)."""
+    import xxhash
+    from Isabelle_RPC_Host.universal_key import xor_theory_prefix
+
+    def norm(t: str) -> str:
+        return " ".join(t.split())
+    parts = ([category] if category == "formalization" else []) + [
+        norm(name), *(norm(p) for p in patterns), norm(when_to_use), norm(experience)]
+    hash15 = xxhash.xxh128("\x00".join(parts).encode("utf-8")).digest()[:15]
+    return (xor_theory_prefix([h for _, h in constituents])
+            + bytes([int(EntityKind.EXPERIENCE)]) + hash15)
+
+
+async def write_experience(connection: 'Connection', ctxt: Any,
+                           category: ExperienceCategory, name: str, when_to_use: str,
+                           experience: str, patterns: 'list[str] | None',
+                           created: 'dict[str, universal_key]',
+                           pending: 'Pending_Refusal | None',
+                           ) -> 'tuple[Write_Outcome, Pending_Refusal | None]':
+    """Write an experience of ``category`` for a host's agent (§4).
+
+    ``patterns`` (proof only) are in Isabelle's ASCII notation, read in ``ctxt``.
+    ``created`` (name -> key, the experiences the agent created) and ``pending``
+    are the host's state of §4.3; ``created`` is updated in place, and the
+    pending refusal after this write is returned with the outcome.
+
+    The rule, for a write of name ``n``.  Its targets are the keys ``created`` has
+    for ``n`` and the keys ``pending`` showed under ``n`` that are still stored.
+    1. ``n`` has a target: store, delete every target but the new key: Updated.
+    2. ``n`` is the name ``pending`` refused: the agent confirms it is new: Saved.
+    3. Otherwise check for duplicates among the experiences of ``category``:
+       an overlap refuses the write and becomes the pending refusal; else Saved.
+    Storing clears the pending refusal.  Every expected outcome is data; the
+    only exception caught is the embedding service's failing after its retries."""
+    fields = {"name": name, "when_to_use": when_to_use, "experience": experience}
+    for field, text in fields.items():
+        if not text.strip():
+            return Empty_Field(field), pending
+    if category == "proof" and (not patterns or not all(p.strip() for p in patterns)):
+        return Empty_Field("patterns"), pending
+
+    constituents: 'list[tuple[str, bytes]]' = []
+    if category == "proof":
+        consts_raw, unreadable = await connection.callback(
+            "Experience.constituents", (ctxt, patterns))
+        if unreadable:
+            return Unreadable_Patterns(list(unreadable)), pending
+        constituents = [(n if isinstance(n, str) else n.decode("utf-8"), bytes(h))
+                        for n, h in consts_raw]
+    key = experience_key(category, constituents, name, when_to_use, experience, patterns or [])
+    # Built once: every later text is document_text_of of this record.
+    rec = SemanticRecord(
+        EntityKind.EXPERIENCE, name, None, when_to_use, None, constituents, experience,
+        list(patterns or ()) if category == "proof" else None,
+        experience_category=None if category == "proof" else category)
+    store = await connection.semantic_vector_store()  # type: ignore[attr-defined]
+
+    candidates = ([created[name]] if name in created else []) + sorted(
+        pending.shown.get(name, ()) if pending is not None else ())
+    targets = [uk for uk, stored in zip(candidates, Semantic_DB.contains(candidates))
+               if stored]
+    if targets:                                               # rule 1
+        await put_experience(store, key, rec)
+        for uk in set(targets) - {key}:
+            delete_experience(uk)
+        created[name] = key
+        return Updated(key), None
+    if pending is not None and pending.name == name:          # rule 2
+        await put_experience(store, key, rec)
+        created[name] = key
+        return Saved(key), None
+    try:                                                      # rule 3
+        overlap = await _overlap(store, ctxt, category, key, rec)
+    except EmbeddingServiceFailed:
+        return Embedding_Failed(), pending
+    if overlap:
+        shown: 'dict[str, set[universal_key]]' = {}
+        for uk, other in overlap:
+            shown.setdefault(other.name, set()).add(uk)
+        return Possible_Duplicate(overlap), Pending_Refusal(name, shown)
+    await put_experience(store, key, rec)
+    created[name] = key
+    return Saved(key), None
+
+
+async def _overlap(store: 'Semantic_Vector_Store', ctxt: Any, category: ExperienceCategory,
+                   key: 'universal_key', rec: SemanticRecord,
+                   ) -> 'list[tuple[universal_key, SemanticRecord]]':
+    """The stored experiences of ``category`` among the five nearest to ``rec``
+    above DUPLICATE_THRESHOLD, ``key`` itself excepted.  Over every experience
+    key of both layers (not the availability-scoped ``_experience_hits``), so a
+    duplicate made under other theories is found too; raw cosines from ``topk``,
+    without the boost and the reranker of ``lookup``."""
+    from . import embedding_config
+    keys = sorted(Experience_Index.all_keys())
+    records = {uk: r for uk, r in zip(keys, Semantic_DB.get_many(keys))
+               if r is not None and experience_category_of(r) == category}
+    if not records:
+        return []
+    doc_text = document_text_of(rec)
+    assert doc_text is not None
+    qvec = (await store.emb_provider.embed(
+        [doc_text], role="query",
+        task_override=embedding_config.experience_task_description(category))).vectors[0]
+    hits = await store.topk(qvec, list(records), _DUPLICATE_K, ctxt=ctxt,
+                            interpret_in_auto_embed=False)
+    return [(uk, records[uk]) for uk, score in hits
+            if uk != key and score > DUPLICATE_THRESHOLD]

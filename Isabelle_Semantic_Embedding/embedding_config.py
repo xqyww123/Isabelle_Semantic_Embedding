@@ -141,9 +141,18 @@ def task_description() -> str:
 _DEFAULT_EXPERIENCE_TASK_DESCRIPTION = (
     "Given a proof situation, retrieve experiences and proof strategies "
     "that help prove the goal")
+# The same for the formalization category (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md
+# §11 item 10), under a configuration key of its own.
+_DEFAULT_FORMALIZATION_EXPERIENCE_TASK_DESCRIPTION = (
+    "Given a formalization task, retrieve experiences that help write its "
+    "definitions and statements in Isabelle")
 
 
-def experience_task_description() -> str:
-    """Task sentence for embedding an experience-memory retrieval query."""
+def experience_task_description(category: str) -> str:
+    """Task sentence for embedding a retrieval query for experiences of
+    ``category`` ("proof" or "formalization")."""
     cfg = load_embedding_config()
+    if category == "formalization":
+        return (cfg.get("formalization_experience_task_description")
+                or _DEFAULT_FORMALIZATION_EXPERIENCE_TASK_DESCRIPTION)
     return cfg.get("experience_task_description") or _DEFAULT_EXPERIENCE_TASK_DESCRIPTION

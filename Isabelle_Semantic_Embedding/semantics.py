@@ -7,7 +7,7 @@ import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import lmdb
 import msgpack
@@ -164,8 +164,19 @@ _WRITE_BATCH: int = 10_000
 # `unpack_fields`' padding destroys exactly the tuple-length signal
 # migrate_entity_positions._scan and the reached/not-reached audits exist to
 # read -- those keep reading len(msgpack.unpackb(raw)) raw.
-RECORD_FIELD_COUNT = 16   # keep equal to _encode's field count below
+RECORD_FIELD_COUNT = 17   # keep equal to _encode's field count below
 F_KIND, F_NAME, F_INTERPRETATION, F_POSITION, F_FROM_COLLECTION = 0, 1, 3, 12, 13
+
+
+# An experience's category (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3): how to
+# prove a class of goals, or how a kind of notion is best written in Isabelle.
+ExperienceCategory = Literal["proof", "formalization"]
+
+
+def experience_category_of(rec: 'SemanticRecord') -> ExperienceCategory:
+    """The category of the experience ``rec``.  A proof experience stores None, so
+    every record written before the field reads as one."""
+    return "formalization" if rec.experience_category == "formalization" else "proof"
 
 
 def unpack_fields(raw: bytes) -> list:
@@ -283,6 +294,9 @@ class _Semantic_DB:
         #                          patterns (drives availability), same
         #                          XOR-prefix convention as thm/rule keys
         #   experience          -> the how-to-prove payload (NOT embedded)
+        #   experience_category -> None for a proof experience, "formalization" for
+        #                          one that says how a kind of notion is best written
+        #                          in Isabelle (no goal_patterns, constituents []).
         # locale_provenance is always None for experiences.
         kind: EntityKind
         name: str
@@ -378,6 +392,11 @@ class _Semantic_DB:
         # record written with the switch off, and on every record written before
         # this field existed.
         migrated_from: 'bytes | None' = None
+        # EXPERIENCE-only: None for a proof experience, "formalization" for a
+        # formalization experience (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.1).
+        # None for every other kind and on every record written before this field
+        # existed.  Read it through experience_category_of.
+        experience_category: 'str | None' = None
         # A display record's entities block (ai-artifacts/LINK_LAYER_PLAN.md §2, D50):
         # document_text_of appends it and no renderer prints it -- the mirror image
         # of `experience`.  None on every stored record: a display record is built
@@ -475,23 +494,27 @@ class _Semantic_DB:
 
     @staticmethod
     def _decode(raw: bytes) -> 'Record':
-        """Decode a stored record.  Records with fewer than 16 fields read with the
+        """Decode a stored record.  Records with fewer than 17 fields read with the
         missing trailing fields (locale_provenance, theory_constituents, experience,
         goal_patterns, semantic_digest, deps, version, interpreted_at, position,
-        from_collection, baseline_interpretation, migrated_from) = None.
+        from_collection, baseline_interpretation, migrated_from,
+        experience_category) = None.
 
         The codec is positional tail-append (8 -> 12 with the incremental
         invalidation fields, CHECK_OUTDATE_PLAN.md §3.1; 12 -> 13 with the entity
         position, archive/plans/ENTITY_POSITION_PLAN.md §4; 13 -> 14 with from_collection,
         archive/plans/DYNAMIC_MEMBER_NAMING_PLAN.md §2.2; 14 -> 15 with
         baseline_interpretation, ai-artifacts/SEMANTIC_CHANGE_GATE_PLAN.md §6.1;
-        15 -> 16 with migrated_from, ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §8).
+        15 -> 16 with migrated_from, ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §8;
+        16 -> 17 with experience_category,
+        ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.1).
         NB code from before the 12-field
         codec truncates at [:8] and would DROP the four incremental fields on its
-        next write of the record, and code from before the 13-, 14-, 15- or 16-field
+        next write of the record, and code from before the 13- to 17-field
         codecs drops `position` / `from_collection` / `baseline_interpretation` /
-        `migrated_from` the same way -- do not run an older build against a store
-        that has them.
+        `migrated_from` / `experience_category` the same way -- do not run an
+        older build against a store that has them.  (A build from before the
+        17-field codec also reads a formalization experience as a proof one.)
 
         LEGACY (experiences written before goal_patterns became a real field): their
         patterns are a JSON list packed into ``expr``.  Unpack them HERE, at the storage
@@ -501,7 +524,7 @@ class _Semantic_DB:
         vals = unpack_fields(raw)
         (kind, name, expr, sem, prov_raw, consts_raw, experience, pats_raw,
          digest_raw, deps_raw, version, interpreted_at, position_raw,
-         from_coll_raw, baseline_raw, migrated_raw) = vals[:RECORD_FIELD_COUNT]
+         from_coll_raw, baseline_raw, migrated_raw, category_raw) = vals[:RECORD_FIELD_COUNT]
         d = _Semantic_DB._dec
         pats = [d(p) for p in pats_raw] if pats_raw is not None else None
         if pats is None and kind == int(EntityKind.EXPERIENCE) and expr is not None:
@@ -544,7 +567,8 @@ class _Semantic_DB:
                                    version, interpreted_at, position,
                                    d(from_coll_raw) if from_coll_raw is not None else None,
                                    d(baseline_raw) if baseline_raw is not None else None,
-                                   bytes(migrated_raw) if migrated_raw is not None else None)
+                                   bytes(migrated_raw) if migrated_raw is not None else None,
+                                   d(category_raw) if category_raw is not None else None)
 
     @staticmethod
     def _encode(record: 'Record') -> bytes:
@@ -571,7 +595,8 @@ class _Semantic_DB:
                               record.position,
                               record.from_collection,
                               record.baseline_interpretation,
-                              record.migrated_from))  # type: ignore[return-value]
+                              record.migrated_from,
+                              record.experience_category))  # type: ignore[return-value]
 
     # --- the global version counter (CHECK_OUTDATE_PLAN.md §3.3) ---
     # One single-byte key, NOT a Record.  Length keeps it apart from everything
@@ -1057,7 +1082,8 @@ class _Semantic_DB:
     # in this set may NEVER take the raw-put path below: changing it changes
     # what the record's vector should be, with no invalidation to notice.
     _EMBEDDED_DOC_FIELDS = frozenset(
-        {"kind", "name", "expr", "interpretation", "goal_patterns", "entities_block"})
+        {"kind", "name", "expr", "interpretation", "goal_patterns", "entities_block",
+         "experience_category"})
 
     @staticmethod
     def _check_raw_put_grant(who: str, fields: 'Iterable[str]') -> None:
@@ -2290,11 +2316,17 @@ class Semantic_Vector_Store(Vector_Store):
         await self.embed_records(ready, force=True)
         return [k for k, _ in ready]
 
-    async def _experience_hits(self, term_patterns: 'list[str]',
-                               ctxt: Any) -> 'dict[universal_key, float]':
-        """Available experience memories → hit_rate.
+    async def _experience_hits(self, term_patterns: 'list[str]', ctxt: Any,
+                               category: ExperienceCategory,
+                               ) -> 'dict[universal_key, float]':
+        """Available experience memories of ``category`` → hit_rate.
 
-        Availability (Python-driven, §3): an experience is available iff every
+        A formalization experience is global (no constituents): the candidates are
+        the ``_GLOBAL`` bucket's experiences of that category, each with hit_rate
+        1.0, and nothing is asked of Isabelle
+        (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.3).
+
+        A proof experience (Python-driven availability, §3): available iff every
         theory in its constituent list is loaded.  We get the loaded theory
         hashes from ML (Context.loaded_theory_hashes), take the inverted-index
         candidates that mention any loaded theory, then keep those whose FULL
@@ -2304,6 +2336,10 @@ class Semantic_Vector_Store(Vector_Store):
         experience gets 1.0 (pure semantic ranking; the boost is disabled
         downstream)."""
         from .experience_index import Experience_Index
+        if category == "formalization":
+            keys = sorted(Experience_Index.candidates(set()))
+            return {uk: 1.0 for uk, rec in zip(keys, Semantic_DB.get_many(keys))
+                    if rec is not None and experience_category_of(rec) == category}
         conn = self.connection
         if conn is None:
             return {}
@@ -2312,7 +2348,8 @@ class Semantic_Vector_Store(Vector_Store):
         available: list[tuple[universal_key, list[str]]] = []
         for uk in Experience_Index.candidates(loaded):
             rec = Semantic_DB[uk]
-            if rec is None or rec.theory_constituents is None:
+            if (rec is None or rec.theory_constituents is None
+                    or experience_category_of(rec) != category):
                 continue
             if all(h in loaded for _, h in rec.theory_constituents):
                 available.append((uk, rec.goal_patterns or []))
@@ -2337,6 +2374,7 @@ class Semantic_Vector_Store(Vector_Store):
         target_type: str = "",
         ctxt: Any = None,
         interpret_in_auto_embed: 'bool | None' = None,
+        experience_category: 'ExperienceCategory | None' = None,
     ) -> tuple[list[tuple[float, 'SemanticRecord']], list[str], int]:
         """Search the k closest entities to query, filtered by kinds and domain.
         Returns (results, warnings, total) where results are (score, record)
@@ -2354,6 +2392,8 @@ class Semantic_Vector_Store(Vector_Store):
             for other kinds; bidirectional Sign.typ_instance, wildcards allowed)
           theories_include: case-insensitive substrings matched against each
             entity's fully-qualified theory name (any match keeps it)
+        The kind EXPERIENCE returns the experiences of ``experience_category``,
+        the host's; with None it returns none.
         """
         warnings: list[str] = []
         if not kinds:
@@ -2447,9 +2487,9 @@ class Semantic_Vector_Store(Vector_Store):
         # Only when EXPERIENCE is among the requested kinds and the query is a
         # string (experiences are ranked by their own embedded query).
         exp_hit: dict[universal_key, float] = {}
-        if (EntityKind.EXPERIENCE in kinds and self.connection is not None
-                and isinstance(query, str)):
-            exp_hit = await self._experience_hits(term_patterns, ctxt)
+        if (EntityKind.EXPERIENCE in kinds and experience_category is not None
+                and self.connection is not None and isinstance(query, str)):
+            exp_hit = await self._experience_hits(term_patterns, ctxt, experience_category)
         if not candidates and not exp_hit:
             return [], warnings, 0
         total = len(candidates) + len(exp_hit)
@@ -2497,11 +2537,11 @@ class Semantic_Vector_Store(Vector_Store):
                                         kinds_phrase=render_kinds(entity_kinds),
                                         ctxt=ctxt,
                                         interpret_in_auto_embed=interpret_in_auto_embed)
-        if exp_hit and query_str is not None:
+        if exp_hit and query_str is not None and experience_category is not None:
             from . import embedding_config as _ecfg
             exp_qvec = (await self.emb_provider.embed(
                 [query_str], role="query",
-                task_override=_ecfg.experience_task_description())).vectors[0]
+                task_override=_ecfg.experience_task_description(experience_category))).vectors[0]
             top = top + await self.topk(exp_qvec, list(exp_hit.keys()), fetch_k,
                                         ctxt=ctxt,
                                         interpret_in_auto_embed=interpret_in_auto_embed)
@@ -2611,7 +2651,7 @@ class Semantic_Vector_Store(Vector_Store):
         store's bound (model, provider).  Text comes only from ``document_text_of`` --
         the one authority, dispatched on kind -- so every write path shares one
         convention.  Records with no embeddable text (interpretation missing, or a
-        an experience with no goal_patterns) are skipped.  With ``force=False`` skips keys
+        proof experience with no goal_patterns) are skipped.  With ``force=False`` skips keys
         already present in this store.  Returns tokens consumed.
 
         Works on in-memory records (no DB round-trip needed), which is what lets

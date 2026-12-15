@@ -64,7 +64,9 @@ from filelock import FileLock, Timeout as _LockTimeout
 # "3": the declaring theories of the classes in a statement's sorts became constituents
 # of theorem/rule keys (Isabelle_RPC's Universal_Key.compute_constituents), which moved
 # 15.6% of them (migrate_class_constituents.py).  A client on the other scheme computes
-# the other keys and silently misses those records.
+# the other keys and silently misses those records.  The same release grew the record's
+# 17th field, `experience_category` (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md
+# §8 item 4): a client from before it reads a formalization experience as a proof one.
 SCHEMA_VERSION = "3"
 VECTOR_FORMAT = "q15"
 

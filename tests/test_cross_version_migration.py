@@ -45,10 +45,9 @@ def _full(**over) -> 'S.SemanticRecord':
 
 # --- §8: the record field `migrated_from` at index 15 ---
 
-def test_migrated_from_is_the_last_stored_field():
+def test_migrated_from_is_stored_at_index_15():
     raw = S.Semantic_DB._encode(_full())
-    assert S.RECORD_FIELD_COUNT == 16 == len(msgpack.unpackb(raw))
-    assert Record._fields.index("migrated_from") == S.RECORD_FIELD_COUNT - 1
+    assert Record._fields.index("migrated_from") == 15
     assert bytes(msgpack.unpackb(raw)[15]) == OLD
 
 
@@ -71,7 +70,7 @@ def test_store_keeps_migrated_from(cache):  # noqa: F811
     assert rec is not None and rec.migrated_from == OLD
 
 
-def test_update_of_a_fifteen_field_record_writes_sixteen(cache):  # noqa: F811
+def test_update_of_a_fifteen_field_record_writes_every_field(cache):  # noqa: F811
     rec = _full(migrated_from=None)
     old = S.pack_fields(msgpack.unpackb(S.Semantic_DB._encode(rec))[:15])
     with S.Semantic_DB._ensure_env().begin(write=True) as txn:
@@ -80,7 +79,7 @@ def test_update_of_a_fifteen_field_record_writes_sixteen(cache):  # noqa: F811
         S.Semantic_DB._put_fields(txn, NEW, {"interpreted_at": 11})
     with S.Semantic_DB._ensure_env().begin() as txn:
         vals = msgpack.unpackb(txn.get(NEW))
-    assert len(vals) == 16 and vals[15] is None and vals[11] == 11
+    assert len(vals) == S.RECORD_FIELD_COUNT and vals[15] is None and vals[11] == 11
 
 
 # --- §3.1: the migration context and its handle ---

@@ -67,7 +67,9 @@ dependencies = [
     # Performant_Isabelle_ML; 0.6.0 also covers 0.5.3's raw pos in
     # Context_Callbacks.entry_of_name (Semantic_Store.declaring_commands) and 0.5.2's
     # RPC_Pretty.plain_string (Tools/explain_term.ML, the Sledgehammer embedding).
-    "isabelle-rpc>=0.6.0",
+    # >=0.7.0, not >=0.6.0: experience_store.write_experience unpacks the pair that the
+    # callback Experience.constituents answers from 0.7.0.
+    "isabelle-rpc>=0.7.0",
     "rocksdict",
     # Floor, not a pin. liblmdb 0.9.35 (bundled in py-lmdb 2.x) carries no
     # corruption regression over 0.9.29 -- the arc trends safer. The ONE release to

@@ -8,7 +8,8 @@ under a writable user DB; deletions are tombstones in the user layer.
 Subcommands:
   collect   Collect semantic interpretations for a theory (requires Isa-REPL)
   list      List all theories in the layered database (offline)
-  remove    Remove theories: tombstone their records, any residency (offline)
+  experiences  List the experiences of both layers (offline)
+  remove    Remove theories or experiences: tombstone their records, any residency (offline)
   prune     Remove OLD GENERATIONS of named theories; dry run by default (offline)
   orphans   Read-only report of records no known theory name can claim (offline)
   reindex   Rebuild the user experience index from semantics.lmdb (offline)
@@ -23,6 +24,8 @@ import os
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Collection
+from typing import TYPE_CHECKING
 
 import lmdb
 import msgpack
@@ -30,6 +33,9 @@ from Isabelle_Semantic_Embedding._paths import semantic_DB_dir
 import Isabelle_Semantic_Embedding.theory_hash_registry as theory_hash_registry
 
 from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
+
+if TYPE_CHECKING:
+    from Isabelle_Semantic_Embedding.semantics import SemanticRecord
 
 # NOTE: Isabelle_Semantic_Embedding is imported lazily, inside the subcommands.
 # Importing it pulls in transformers, httpx and the Claude SDK — seconds of startup that
@@ -305,6 +311,49 @@ def cmd_list(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# experiences
+# ---------------------------------------------------------------------------
+
+def cmd_experiences(args: argparse.Namespace) -> None:
+    """List the experiences of both layers, one per line: key, category, layer,
+    name (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.6).  The key is what
+    `remove` takes; an experience tombstoned in the user layer is not listed."""
+    from Isabelle_RPC_Host.universal_key import EntityKind
+    from Isabelle_Semantic_Embedding.semantics import Semantic_DB, experience_category_of
+    system_sem_path = _system_sem_path()
+    exp_tag = int(EntityKind.EXPERIENCE)
+
+    def experiences_in(path: str) -> 'dict[bytes, SemanticRecord | None]':
+        """key -> record, or None for a tombstone."""
+        found: 'dict[bytes, SemanticRecord | None]' = {}
+        env = lmdb.open(path, readonly=True, lock=False)
+        with env.begin() as txn:
+            for key, val in txn.cursor():
+                key, val = bytes(key), bytes(val)
+                if len(key) == 32 and key[16] == exp_tag:
+                    found[key] = None if val == b"" else Semantic_DB._decode(val)
+        env.close()
+        return found
+
+    user = experiences_in(SEMANTICS_DB_PATH) if os.path.exists(SEMANTICS_DB_PATH) else {}
+    system = experiences_in(system_sem_path) if system_sem_path is not None else {}
+    rows = []
+    for key in user.keys() | system.keys():
+        rec = user[key] if key in user else system[key]
+        if rec is None:
+            continue
+        layer = ("system+user" if key in user and key in system
+                 else "user" if key in user else "system")
+        rows.append((experience_category_of(rec), rec.name, key.hex(), layer))
+    if not rows:
+        print("No experiences in the database.")
+        return
+    print(f"{'KEY':<64}  {'CATEGORY':<13}  {'LAYER':<11}  NAME")
+    for category, name, key_hex, layer in sorted(rows):
+        print(f"{key_hex}  {category:<13}  {layer:<11}  {name}")
+
+
+# ---------------------------------------------------------------------------
 # remove
 # ---------------------------------------------------------------------------
 
@@ -360,21 +409,25 @@ def _discover_theory_hashes(system_sem_path: 'str | None',
 def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
                      system_sem_path: 'str | None',
                      include_experiences: bool = True,
-                     ) -> 'tuple[set[bytes], dict[bytes, int], dict[bytes, list[bytes]], bool]':
+                     experience_keys: 'Collection[bytes]' = (),
+                     ) -> 'tuple[set[bytes], dict[bytes, int], dict[bytes, list[bytes]], bool, dict[bytes, SemanticRecord]]':
     """Every key belonging to a theory hash in `resolved_set`, over BOTH layers:
     name-addressed by prefix, thm/rule/experience by constituent list, the
-    16-byte theory-status key included.  Returns (keys_to_tomb, per-hash entity
-    counts, experience removals with their constituents, any_system_resident).
+    16-byte theory-status key included; and every EXPERIENCE record stored at a
+    key of `experience_keys`.  Returns (keys_to_tomb, per-hash entity counts,
+    experience removals with their constituents, any_system_resident, the
+    records found at `experience_keys`).
 
     `include_experiences=False` leaves EXPERIENCE records untouched (prune's
     scope, CHECK_OUTDATE_PLAN §10: experience retrieval walks the bucket index,
     not recomputed keys, so old-generation constituents do not strand them)."""
     from Isabelle_RPC_Host.universal_key import EntityKind
-    from Isabelle_Semantic_Embedding.semantics import record_constituent_hashes
+    from Isabelle_Semantic_Embedding.semantics import Semantic_DB, record_constituent_hashes
     exp_tag = int(EntityKind.EXPERIENCE)
     del_counts: dict[bytes, int] = defaultdict(int)
     keys_to_tomb: set[bytes] = set()
     exp_removals: dict[bytes, list[bytes]] = {}
+    named_experiences: 'dict[bytes, SemanticRecord]' = {}
     any_system_resident = False
 
     def visit(key: bytes, val: bytes, in_system: bool) -> None:
@@ -397,7 +450,8 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
                 matched = consts & resolved_set
         elif key[:16] in resolved_set:
             matched = {key[:16]}                 # incl. the 16-byte status key
-        if not matched:
+        named = is_exp and key in experience_keys
+        if not matched and not named:
             return
         keys_to_tomb.add(key)
         if in_system:
@@ -407,6 +461,8 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
                 del_counts[thy] += 1
         if is_exp:
             exp_removals[key] = sorted(consts or set())
+        if named:
+            named_experiences[key] = Semantic_DB._decode(val)
 
     if os.path.exists(SEMANTICS_DB_PATH):
         env = lmdb.open(SEMANTICS_DB_PATH, readonly=True, lock=False)
@@ -424,7 +480,7 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
                 if key not in tombstoned_keys:
                     visit(key, bytes(val), in_system=True)
         env.close()
-    return keys_to_tomb, del_counts, exp_removals, any_system_resident
+    return keys_to_tomb, del_counts, exp_removals, any_system_resident, named_experiences
 
 
 def _execute_removal(keys_to_tomb: set[bytes],
@@ -468,25 +524,49 @@ def _execute_removal(keys_to_tomb: set[bytes],
     env.close()
 
 
+def _is_experience_key(ident: str) -> bool:
+    """A full experience key, 64 hex digits (from `experiences` output).  A theory
+    hash prefix has at most 32, so the two kinds of argument cannot be confused."""
+    return len(ident) == 64 and all(c in "0123456789abcdefABCDEF" for c in ident)
+
+
+def _counted(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
 def cmd_remove(args: argparse.Namespace) -> None:
-    """Remove theories from the LAYERED database (§4 of the plan, per L8).
+    """Remove theories or experiences from the LAYERED database (§4 of the plan,
+    per L8; experiences by key, ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.6).
 
     Every record of each requested theory -- ANY residency -- is tombstoned in
     the user layer (`put(key, b"")`), as are its vectors; user-index entries are
     really dropped.  A system-resident record is thereby masked locally and drops
-    out of the published snapshot at the next release."""
+    out of the published snapshot at the next release.  An experience named by its
+    full key is removed the same way."""
+    from Isabelle_Semantic_Embedding.semantics import experience_category_of
     system_sem_path = _system_sem_path()
     hash_to_name = _load_theory_names()
 
     thy_hashes_in_db, tombstoned_keys = _discover_theory_hashes(system_sem_path)
 
-    resolved = _resolve_identifiers(args.identifiers, thy_hashes_in_db, hash_to_name)
-    if not resolved:
-        sys.exit(1)
+    exp_args = list(dict.fromkeys(i.lower() for i in args.identifiers if _is_experience_key(i)))
+    thy_args = [i for i in args.identifiers if not _is_experience_key(i)]
+    resolved: list[bytes] = []
+    if thy_args:
+        resolved = _resolve_identifiers(thy_args, thy_hashes_in_db, hash_to_name)
+        if not resolved:
+            sys.exit(1)
     resolved_set = set(resolved)
 
-    keys_to_tomb, del_counts, exp_removals, any_system_resident = \
-        _collect_removal(resolved_set, tombstoned_keys, system_sem_path)
+    keys_to_tomb, del_counts, exp_removals, any_system_resident, named = \
+        _collect_removal(resolved_set, tombstoned_keys, system_sem_path,
+                         experience_keys={bytes.fromhex(i) for i in exp_args})
+    unmatched = [i for i in exp_args if bytes.fromhex(i) not in named]
+    if unmatched:
+        for i in unmatched:
+            print(f"Error: '{i}' does not match any experience in the database.",
+                  file=sys.stderr)
+        sys.exit(1)
 
     # Print summary
     print("Will remove:")
@@ -494,6 +574,9 @@ def cmd_remove(args: argparse.Namespace) -> None:
         name = hash_to_name.get(h, "?")
         count = del_counts.get(h, 0)
         print(f"  {name:<50}  {count:>5} entities  [{h.hex()}]")
+    for i in exp_args:
+        rec = named[bytes.fromhex(i)]
+        print(f"  experience {rec.name}  ({experience_category_of(rec)})  [{i}]")
     if any_system_resident:
         # A statement of fact, not an alarm -- hence no "Warning:" prefix, and
         # one line rather than a per-row tag.  It belongs BEFORE the confirmation
@@ -516,12 +599,20 @@ def cmd_remove(args: argparse.Namespace) -> None:
 
     _execute_removal(keys_to_tomb, exp_removals)
 
-    theories_word = "theory" if len(resolved) == 1 else "theories"
     # "tombstoned" is the name of a storage technique; the user asked to remove
     # records, and what they get told is that the records went, with the derived
     # data that hung off them.
-    print(f"Removed {len(resolved)} {theories_word} ({len(keys_to_tomb)} records, "
-          f"with their vectors and index entries).")
+    records = _counted(len(keys_to_tomb), "record", "records")
+    if not exp_args:
+        print(f"Removed {_counted(len(resolved), 'theory', 'theories')} ({records}, "
+              f"with their vectors and index entries).")
+    elif not resolved:
+        print("Removed 1 experience (with its vector and index entry)." if len(exp_args) == 1
+              else f"Removed {len(exp_args)} experiences (with their vectors and index entries).")
+    else:
+        print(f"Removed {_counted(len(resolved), 'theory', 'theories')} and "
+              f"{_counted(len(exp_args), 'experience', 'experiences')} ({records}, "
+              f"with their vectors and index entries).")
 
 
 # ---------------------------------------------------------------------------
@@ -664,7 +755,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
         print("Nothing to prune.")
         return
 
-    keys_to_tomb, del_counts, exp_removals, _sys_res = _collect_removal(
+    keys_to_tomb, del_counts, exp_removals, _sys_res, _ = _collect_removal(
         doomed, tombstoned_keys, system_sem_path, include_experiences=False)
     n_vec = len(_vector_store_paths())
     print(f"\nWould tombstone {len(keys_to_tomb)} records across "
@@ -727,22 +818,21 @@ def cmd_orphans(args: argparse.Namespace) -> None:
             if len(key) <= 16 or val == b"":
                 continue                         # status / counter / tombstone
             scanned += 1
-            owner: 'bytes | None'
             if is_xor_prefixed_key(key):
                 consts = record_constituent_hashes(val)
                 if consts is None:
                     legacy += 1                  # pre-constituent record: unattributable
                     continue
+                if not consts:
+                    continue                     # a global experience: no theory claims it
                 if any(h in hash_to_name for h in consts):
                     continue
-                owner = min(consts) if consts else None
+                owner = min(consts)
             else:
                 if key[:16] in hash_to_name:
                     continue
                 owner = key[:16]
             n_orphans += 1
-            if owner is None:
-                continue
             try:
                 vals = msgpack.unpackb(val)
                 kind = EntityKind(vals[0]).label
@@ -1418,10 +1508,14 @@ def main() -> None:
     # list
     p_list = sub.add_parser("list", help="List all theories in the semantic database")
 
+    # experiences
+    sub.add_parser("experiences", help="List the stored experiences of both layers")
+
     # remove
-    p_remove = sub.add_parser("remove", help="Remove theories from the database")
+    p_remove = sub.add_parser("remove", help="Remove theories or experiences from the database")
     p_remove.add_argument("identifiers", nargs="+",
-        help="Theory names or universal key hex prefixes (from 'list' output)")
+        help="Theory names, universal key hex prefixes (from 'list' output), or full "
+             "experience keys (from 'experiences' output)")
     p_remove.add_argument("--force", action="store_true", help="Skip confirmation prompt")
 
     # prune (CHECK_OUTDATE_PLAN §10)
@@ -1517,7 +1611,8 @@ def main() -> None:
     # contrib/isasearch-web (site_export.py there); no subcommand here.
 
     args = parser.parse_args()
-    {"collect": cmd_collect, "list": cmd_list, "remove": cmd_remove,
+    {"collect": cmd_collect, "list": cmd_list, "experiences": cmd_experiences,
+     "remove": cmd_remove,
      "prune": cmd_prune, "orphans": cmd_orphans,
      "reindex": cmd_reindex, "fsck": cmd_fsck, "embed": cmd_embed,
      "status": cmd_status, "pull": cmd_pull, "export": cmd_export,

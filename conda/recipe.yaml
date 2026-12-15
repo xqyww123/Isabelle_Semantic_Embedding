@@ -336,11 +336,14 @@ requirements:
     # Semantic_Store.declaring_commands reading Context_Callbacks.entry_of_name's pos as
     # a raw Position.T, flattened in 0.5.0-0.5.2.)
     #
-    # >=0.6.0, not >=0.5.3: the session calls Theory_Hash_Store (interpret_command.ML,
-    # semantic_store.ML, semantic_interpretation_app.ML), which isabelle-rpc has only
-    # from 0.6.0, where Theory_Hash moved to Performant_Isabelle_ML; against 0.5.3 the
-    # session does not compile.
-    - isabelle-rpc >=0.6.0
+    # (Superseded floor, kept for the record: >=0.6.0 was for the session calling
+    # Theory_Hash_Store (interpret_command.ML, semantic_store.ML,
+    # semantic_interpretation_app.ML), which isabelle-rpc has only from 0.6.0, where
+    # Theory_Hash moved to Performant_Isabelle_ML.)
+    #
+    # >=0.7.0, not >=0.6.0: experience_store.write_experience unpacks the pair that the
+    # callback Experience.constituents answers from 0.7.0; 0.6.0 answers a bare list.
+    - isabelle-rpc >=0.7.0
     # The performant-ml series this session is built and tested against: moved from
     # 0.1.x to 0.2.x with 0.5.0, together with isabelle-rpc (same reason there: a 0.1.x
     # cap would leave isabelle-minilang unsolvable next to auto-sledgehammer 0.2.0);

@@ -91,7 +91,10 @@ requirements:
     # The first library on Isabelle2026, the generation this payload is built
     # for (owner, 2026-12-13); an Isabelle2025-2 install keeps the previous
     # package.  The layered read facade itself dates from 0.3.0.
-    - isabelle-semantic-embedding >=0.6.0
+    # >=0.7.0, not >=0.6.0: snapshot format "3" -- the key scheme that counts sort
+    # classes, and the record's 17th field experience_category, which an older
+    # library drops (snapshot_sync.SCHEMA_VERSION); 0.6.0 refuses the payload.
+    - isabelle-semantic-embedding >=0.7.0
   # rattler-build's name for conda-build's `run_constrained` (the first
   # dispatch failed on the old spelling).
   run_constraints:

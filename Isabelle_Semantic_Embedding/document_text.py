@@ -42,6 +42,13 @@ def experience_document_text(patterns: list[str], goal_description: str) -> str:
     return "\n".join(lines)
 
 
+def formalization_experience_document_text(when_to_use: str) -> str:
+    """Text embedded for a formalization experience
+    (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §11 item 9): it has no patterns."""
+    return ("This is an experience that aims to help formalize mathematics in Isabelle.\n"
+            "The experience should be used in the following situation:\n" + when_to_use)
+
+
 def entity_document_text(rec: 'SemanticRecord') -> str:
     """Document text for a library entity (constant/type/theorem/rule/...): its
     pretty-printed ``kind name: expr`` plus its interpretation, and, for the
@@ -56,9 +63,9 @@ def entity_document_text(rec: 'SemanticRecord') -> str:
 def document_text_of(rec: 'SemanticRecord') -> str | None:
     """The single authority: the embedding document text for ``rec``, dispatched on
     ``rec.kind``.  Returns ``None`` when the record has no interpretation yet (not
-    embeddable), or -- for an experience -- when its stored patterns fail to parse
-    (a corrupt/legacy record whose patterns could not be recovered); either way the
-    caller skips embedding it.
+    embeddable), or -- for a proof experience -- when its stored patterns fail to
+    parse (a corrupt/legacy record whose patterns could not be recovered); either way
+    the caller skips embedding it.  A formalization experience has no patterns.
 
     Pure function of the record's fields: no DB, no connection.  It works on an
     in-memory record before it is stored, which is what lets ``write_memory`` embed
@@ -67,6 +74,8 @@ def document_text_of(rec: 'SemanticRecord') -> str | None:
     if rec.interpretation is None:
         return None
     if rec.kind == EntityKind.EXPERIENCE:
+        if rec.experience_category is not None:            # "formalization"
+            return formalization_experience_document_text(rec.interpretation)
         # goal_patterns is a real list field, stored in ASCII (the form Isabelle's inner
         # lexer re-parses); rebuild the unicode "semantic form" from it so write and
         # re-embed agree.  No parsing here: _decode unpacks legacy JSON-in-expr records
