@@ -315,10 +315,12 @@ def cmd_list(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_experiences(args: argparse.Namespace) -> None:
-    """List the experiences of both layers, one per line: key, category, layer,
-    name (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.6).  The key is what
-    `remove` takes; an experience tombstoned in the user layer is not listed."""
+    """List every experience the index lists, of both layers, one per line: key,
+    category, layer, name (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.6).
+    The key is what `remove` takes; an experience tombstoned in the user layer,
+    or moved to a later generation, is not listed."""
     from Isabelle_RPC_Host.universal_key import EntityKind
+    from Isabelle_Semantic_Embedding.experience_index import Experience_Index
     from Isabelle_Semantic_Embedding.semantics import Semantic_DB, experience_category_of
     system_sem_path = _system_sem_path()
     exp_tag = int(EntityKind.EXPERIENCE)
@@ -338,7 +340,7 @@ def cmd_experiences(args: argparse.Namespace) -> None:
     user = experiences_in(SEMANTICS_DB_PATH) if os.path.exists(SEMANTICS_DB_PATH) else {}
     system = experiences_in(system_sem_path) if system_sem_path is not None else {}
     rows = []
-    for key in user.keys() | system.keys():
+    for key in (user.keys() | system.keys()) & Experience_Index.all_keys():
         rec = user[key] if key in user else system[key]
         if rec is None:
             continue
@@ -996,8 +998,10 @@ def cmd_fsck(args: argparse.Namespace) -> None:
     # of the two set differences below must be user-scoped -- the system index
     # is immutable and legitimately lists uks the user layer lacks (L17).
     indexed = Experience_Index.all_keys(include_system=False)
-    missing_from_index = c.experience_keys - indexed
-    stale_in_index = indexed - c.experience_keys
+    # An experience moved to a later generation is listed by its copy alone.
+    listed = {k for k, _ in Semantic_DB.experience_entries()}
+    missing_from_index = listed - indexed
+    stale_in_index = indexed - listed
 
     def row(label: str, n: int, note: str = "") -> None:
         print(f"  {label:<46}{n:>7}{'   ' + note if note else ''}")
@@ -1007,8 +1011,8 @@ def cmd_fsck(args: argparse.Namespace) -> None:
     print()
 
     print("[repairable by --fix]")
-    row("EXPERIENCE record present, missing from index", len(missing_from_index))
-    row("index key with no EXPERIENCE record", len(stale_in_index))
+    row("experience missing from the index", len(missing_from_index))
+    row("index key of no experience, or of a moved one", len(stale_in_index))
     row("XOR key prefix disagrees with constituents", len(c.xor_mismatches))
     for bad, good in c.xor_mismatches[:5]:
         rec = Semantic_DB[bad]

@@ -803,8 +803,9 @@ def export(outdir: str) -> dict:
       ① omit tombstoned keys everywhere -- records AND their vectors; the
         tombstones themselves never ship (``iter_items`` and the L23 vector
         resolution give this for free);
-      ② rebuild the experience index over the OUTPUT records (the input's live
-        index is NOT shipped);
+      ② rebuild the experience index over the records it ships, read before
+        stripping: a copy's ``migrated_from`` names the record it replaces (the
+        input's live index is NOT shipped);
       ③ stamp ``MANIFEST.json`` (``created_at`` = build time, the L15 clock;
         store stats);
       ④ compacting rewrite -- the key-by-key copy into fresh stores drops free
@@ -828,6 +829,7 @@ def export(outdir: str) -> dict:
 
     # ②' the payload contains PERSISTENT data only; see _ships_predicate.
     from Isabelle_RPC_Host.theory_hash import is_persistent as _hash_persistent
+    from Isabelle_RPC_Host.universal_key import EntityKind
     _ships = _ships_predicate()
 
     out_sem = lmdb.open(os.path.join(outdir, "semantics.lmdb"),
@@ -835,6 +837,8 @@ def export(outdir: str) -> dict:
     n_records = 0
     n_wip_dropped = 0
     batch: list[tuple[bytes, bytes]] = []
+    exp_tag = int(EntityKind.EXPERIENCE)
+    experiences: list[tuple[bytes, bytes]] = []    # shipped, before stripping (②)
 
     def _flush(env: lmdb.Environment) -> None:
         nonlocal batch
@@ -849,6 +853,8 @@ def export(outdir: str) -> dict:
             n_wip_dropped += 1
             continue
         # a 16-byte key is a theory-status record, not an entity
+        if len(k) == 32 and k[16] == exp_tag:
+            experiences.append((k, v))
         batch.append((k, v if len(k) <= 16 else _shipped_record(v)))
         n_records += 1
         if len(batch) >= _EXPORT_BATCH:
@@ -857,13 +863,13 @@ def export(outdir: str) -> dict:
     if n_wip_dropped:
         _log(f"  dropped {n_wip_dropped} WIP/counter key(s) from the payload")
 
-    # ② the system experience index of the payload, built over the OUTPUT.
+    # ② the system experience index of the payload, over the shipped records
+    # read before stripping (the payload's migrated_from is None).
     _log("  building the experience index...")
     out_idx = lmdb.open(os.path.join(outdir, "experience_index.lmdb"),
                         map_size=1 << 27)
-    with out_sem.begin() as txn:
-        n_exp = Experience_Index.rebuild(
-            Semantic_DB._scan_experiences(txn), env=out_idx)
+    n_exp = Experience_Index.rebuild(
+        Semantic_DB._scan_experiences(experiences), env=out_idx)
     _log(f"  {n_exp} experience(s) indexed")
 
     # ① vectors: every store visible in the layered world (user cache stores

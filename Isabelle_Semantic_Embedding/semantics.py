@@ -1255,20 +1255,23 @@ class _Semantic_DB:
         return len(to_delete)
 
     @staticmethod
-    def _scan_experiences(txn: Any) -> 'list[tuple[universal_key, list[bytes]]]':
-        """``(key, constituent theory hashes)`` for every EXPERIENCE record seen by txn.
+    def _scan_experiences(items: 'Iterable[tuple[bytes, bytes]]',
+                          ) -> 'list[tuple[universal_key, list[bytes]]]':
+        """``(key, constituent theory hashes)`` for every EXPERIENCE record among
+        the raw ``(key, value)`` items that an index lists: all but a record whose
+        copy in a later generation is among them too (the copy's ``migrated_from``
+        names it; the copy is listed in its place, `MigrationContext.move_experiences`).
+        The caller chooses the items: a layer's cursor, or what an export ships.
 
         Experience keys are XOR-prefixed (32 bytes, kind tag at byte 16), so they
         are recognized from the key alone; only the matches are decoded.
-
-        A USER-layer-only scan, deliberately (plan §3.1): it feeds the rebuild of
-        the user experience index, and the system index ships pre-built with the
-        system DB (L16).  Tombstones are skipped before decoding -- which also
-        correctly drops a tombstoned uk from the rebuilt user index."""
+        Tombstones are skipped before decoding -- which also correctly drops a
+        tombstoned uk from the rebuilt user index."""
         from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
         tag = int(EntityKind.EXPERIENCE)
         entries: list[tuple[bytes, list[bytes]]] = []
-        for key, val in txn.cursor():
+        moved: set[bytes] = set()
+        for key, val in items:
             key = bytes(key)
             if not is_xor_prefixed_key(key) or key[16] != tag:
                 continue
@@ -1276,12 +1279,15 @@ class _Semantic_DB:
                 continue
             rec = _Semantic_DB._decode(bytes(val))
             entries.append((key, [h for _, h in (rec.theory_constituents or [])]))
-        return entries
+            if rec.migrated_from is not None:
+                moved.add(rec.migrated_from)
+        return [e for e in entries if e[0] not in moved]
 
     def experience_entries(self) -> 'list[tuple[universal_key, list[bytes]]]':
-        """``(key, constituent theory hashes)`` for every EXPERIENCE record."""
+        """``(key, constituent theory hashes)`` for every EXPERIENCE record the
+        user index lists (`_scan_experiences`)."""
         with self._ensure_env().begin() as txn:
-            return self._scan_experiences(txn)
+            return self._scan_experiences(txn.cursor())
 
     def rebuild_experience_index(self) -> int:
         """Rebuild experience_index.lmdb from the EXPERIENCE records stored here.
@@ -1306,7 +1312,7 @@ class _Semantic_DB:
         holds the index lock while wanting the semantics one, so no deadlock."""
         from .experience_index import Experience_Index
         with self._ensure_env().begin(write=True) as txn:
-            return Experience_Index.rebuild(self._scan_experiences(txn))
+            return Experience_Index.rebuild(self._scan_experiences(txn.cursor()))
 
     class Consistency(NamedTuple):
         """What a whole-store consistency scan found.  See isabelle_semantics fsck."""
@@ -1704,11 +1710,12 @@ async def _definition_at(
     connection: Connection, pos: IsabellePosition,
 ) -> tuple[str, IsabellePosition] | None:
     """The source of the command at *pos* and the position of its start
-    (symbol offset), or ``None`` when no command is found there or the hosting
-    command did not install `PIDE_State.make_command_at_position_callback`.
+    (symbol offset) -- for a command concluding a proof, the goal command it
+    concludes -- or ``None`` when no command is found there or the hosting
+    command does not carry `Semantic_Store.make_entity_callbacks`.
     Only Isa-Mini's retrieval.py still calls it."""
-    from .hover import command_at_position
-    cmd = await command_at_position(pos, connection)
+    from .hover import declaring_command_at_position
+    cmd = await declaring_command_at_position(pos, connection)
     if cmd is None:
         return None
     source, start_offset, _ = cmd

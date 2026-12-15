@@ -4,6 +4,7 @@ Run with  python -m pytest contrib/Semantic_Embedding/tests/test_cross_version_m
 """
 import asyncio
 import logging
+from argparse import Namespace
 
 import msgpack
 import pytest
@@ -780,6 +781,31 @@ def test_experiences_move_once_with_every_mapped_constituent(cache):  # noqa: F8
     assert _vectors(cache)[new[both]] == b"vb"
 
 
+def test_a_rebuilt_index_lists_what_the_move_left_listed(cache, monkeypatch, capsys):  # noqa: F811
+    # Two moves in a row (Pure: P0 -> P1 -> P2): the index lists the last copy alone,
+    # an experience no migration moved, and, once its copy is gone, the one before.
+    from Isabelle_Semantic_Embedding import isabelle_semantics as cli
+    P2 = H(0x18)
+    ctx = _exp_world(cache)
+    old = _experience([("Pure", P0)], b"e")
+    other = _experience([("Tst.B", B_0)], b"o")
+    ctx.summary(str(cache))
+    _registry([(P0, "Pure", 1), (P1, "Pure", 2), (P2, "Pure", 3)], finished=[P0, P1])
+    _ctx([("Pure", P2)]).summary(str(cache))
+    copy, last = exp_key([P1], b"e"), exp_key([P2], b"e")
+    assert all(S.Semantic_DB[k] is not None for k in (old, copy, last))
+    assert Experience_Index.all_keys(include_system=False) == {last, other}
+
+    monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
+    cli.cmd_fsck(Namespace(system=False, fix=False))
+    assert capsys.readouterr().out.endswith("All checks passed.\n")
+    assert S.Semantic_DB.rebuild_experience_index() == 2
+    assert Experience_Index.all_keys(include_system=False) == {last, other}
+
+    write_user({last: S.TOMBSTONE})
+    assert {k for k, _ in S.Semantic_DB.experience_entries()} == {copy, other}
+
+
 @pytest.mark.parametrize("site", ["_add_in", "_remove_in"])
 def test_experience_move_resumes_after_an_interrupt(cache, monkeypatch, site):  # noqa: F811
     # The interrupt lands in either half of step (3); only one transaction for both
@@ -854,6 +880,43 @@ def test_export_strips_the_build_only_fields(cache, tmp_path):  # noqa: F811
     assert (t.deps, t.version, t.interpreted_at, t.theory_constituents) == (
         None, None, None, [("Tst.T", T1)])
     assert status == FINISHED                       # a theory-status record ships as it is
+
+
+def test_the_payload_index_and_the_listing_show_a_moved_experience_once(
+        cache, tmp_path, monkeypatch, capsys):  # noqa: F811
+    # The export reads migrated_from before stripping it: the payload's index lists the
+    # copy, not the record it replaces, though both ship.
+    import lmdb as _lmdb
+    import Isabelle_Semantic_Embedding.snapshot_sync as SS
+    from Isabelle_Semantic_Embedding import isabelle_semantics as cli
+    from layered_db import reset_singletons
+    ctx = _exp_world(cache)
+    old = _experience([("Pure", P0)], b"e")
+    other = _experience([("Tst.B", B_0)], b"o")
+    ctx.summary(str(cache))
+    copy = exp_key([P1], b"e")
+    SS.export(str(tmp_path / "out"))
+    env = _lmdb.open(str(tmp_path / "out" / "experience_index.lmdb"), readonly=True, lock=False)
+    with env.begin() as txn:
+        listed = {bytes(k) for _, raw in txn.cursor() for k in msgpack.unpackb(raw)}
+    env.close()
+    assert listed == {copy, other}
+    env = _lmdb.open(str(tmp_path / "out" / "semantics.lmdb"), readonly=True, lock=False)
+    with env.begin() as txn:
+        assert txn.get(old) is not None
+        assert S.Semantic_DB._decode(bytes(txn.get(copy))).migrated_from is None
+    env.close()
+
+    monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
+
+    def keys_listed() -> 'list[str]':
+        reset_singletons()                  # the command opens the stores raw, as a CLI process
+        capsys.readouterr()
+        cli.cmd_experiences(Namespace())
+        return sorted(r.split()[0] for r in capsys.readouterr().out.splitlines()[1:])
+    assert keys_listed() == sorted([copy.hex(), other.hex()])
+    (tmp_path / "out").rename(cache / "system")             # the payload as the system layer
+    assert keys_listed() == sorted([copy.hex(), other.hex()])
 
 
 # --- §3.9: the dry run ---
