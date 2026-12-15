@@ -22,18 +22,18 @@ This library is not normally used directly. A typical entry point is [AoA](https
 
 ## 3. Fetching the prebuilt database
 
-The author provides pre-computed semantic interpretations, together with their Qwen3-8B embeddings, covering part of Isabelle/HOL 2025-2 and `afp-2026-05-13`. Download them for immediate use with the following `bash`/`powershell` commands:
+The author provides pre-computed semantic interpretations, together with their Qwen3-8B embeddings, covering the libraries of Isabelle2026 and the AFP `afp-2026-10-26`. Download them for immediate use with the following `bash`/`powershell` commands:
 ```bash
 conda activate <YOUR_ENV>
 isabelle-semantics pull      # download the prebuilt database and merge it into the local DB
 isabelle-semantics status    # compare the local database against the prebuilt one
 ```
-Note: complete pre-computed interpretations of the AFP, together with the exact `afp-2026-05-13` version they correspond to, will be published soon; this section will be updated accordingly.
+Note: an entity is found in the prebuilt database only when its theory comes from a heap (a session built with `isabelle build`, not a theory an editor loads from source) and its theory file, and the file of every theory it imports, is byte-identical to the one the database was built from: the files of Isabelle2026 as released, and for the AFP `afp-2026-10-26` with a local patch, which removes `nitpick` calls from 111 theory files of 28 entries (AnselmGod, AOT, AxiomaticCategoryTheory, Axiom_Free_Ontological_Trinity, Boolos_Curious_Inference_Automated, CondNormReasHOL, Correctness_Algebras, FaithfulPMLinHOL, GewirthPGCProof, GoedelGod, KAT_and_DRA, Lowe_Ontological_Argument, Mereology, MSOinHOL, Multirelations, Multirelations_Heterogeneous, Notes_On_Goedels_Ontological_Argument, PAL, PLM, Regular_Algebras, Relational_Cardinality, Relational_Divisibility, Relational_Paths, SimplifiedOntologicalArgument, Stellar_Quorums, Subset_Boolean_Algebras, Topological_Semantics, Types_Tableaus_and_Goedels_God) and comments out one `instantiation` in Rank_Nullity_Theorem. With an unmodified `afp-2026-10-26`, the theories of those 29 entries and the theories that import them (Gauss_Jordan, Smith_Normal_Form and others) are not found. A conda package of exactly this AFP, `isabelle-afp`, is planned; this section will say when it is available.
 
 
 ## 4. Running semantic interpretation on your own theories
 
-The prebuilt database covers only part of Isabelle/HOL and `afp-2026-05-13`. To interpret and embed your own theories, use the `run_semantic_interpretation` command:
+The prebuilt database covers only the libraries of Isabelle2026 and `afp-2026-10-26`. To interpret and embed your own theories, use the `run_semantic_interpretation` command:
 
 ```isabelle
 theory My_Wonderful_Theory
@@ -54,11 +54,11 @@ Be aware that interpretation and embedding together can take a long time; please
 
 ## 5. Configuring the embedding provider
 
-By default, the system uses Claude Code with `claude-opus-4-8[1m]` for semantic interpretation, and `Qwen/Qwen3-Embedding-8B` for embedding.
+By default, the system uses Claude Code with the Claude Code CLI's own default model for semantic interpretation, and `Qwen/Qwen3-Embedding-8B` for embedding.
 
 The interpreter is chosen with a single setting naming the backend and, optionally, its model:
 ```isabelle
-declare [[Semantic_Embedding.interpretation_driver = "ClaudeCode.claude-opus-4-8[1m]"]]
+declare [[Semantic_Embedding.interpretation_driver = "ClaudeCode.claude-opus-5-5"]]
 ```
 Written without a model (just `"ClaudeCode"`), the backend's own default model is used. The same value can be given as the `INTERPRETATION_DRIVER` environment variable, or, for a batch run, as `semantics_manage collect --driver`; the command line takes precedence over the Isabelle option, which takes precedence over the environment variable. Three backends exist: `ClaudeCode` (the Claude Code CLI on Anthropic's API; with no model, the CLI's own default, not a model set in your Claude Code settings, which the sessions do not read), `Codex[.model]` (the OpenAI Codex SDK, default `gpt-5.6-sol`), and `DeepSeek[.model]` (the same Claude Code CLI pointed at DeepSeek's Anthropic-compatible endpoint, default `deepseek-v4-pro`; the shorthands `DeepSeek.V4-pro` and `DeepSeek.V4-flash` are also accepted).
 
