@@ -26,13 +26,13 @@ schema_version: 1
 # $PREFIX/bin/isabelle-semantics is guaranteed present.  It still fetches
 # nothing (L19 -- no automatic download anywhere).
 #
-# It carries exactly ONE dependency
-# (user decision 2026-07-26, amending the earlier dependency-less wording):
-# a floor on the library that reads it — a pre-layered library would ignore
-# the payload silently, so installing the data must pull a reader that can
-# actually see it.  The edge is one-way (the library deliberately does NOT
-# depend on the data, L3: the library stays lean; `isabelle-ai` carries the
-# batteries), so no cycle.
+# It carries two dependencies.  A floor on the library that reads it (user
+# decision 2026-07-26, amending the earlier dependency-less wording): a
+# pre-layered library would ignore the payload silently, so installing the data
+# must pull a reader that can actually see it.  The edge is one-way (the
+# library deliberately does NOT depend on the data, L3: the library stays lean;
+# `isabelle-ai` carries the batteries), so no cycle.  And the AFP the payload
+# was built from, exactly (owner, 2026-12-15): see its line below.
 #
 # Version = YYYY.MM.DD.HHMM (UTC): SEMANTIC_DATA_VERSION is version_of_created_at
 # of the payload manifest's created_at (plan L15; the manifest is the single clock).
@@ -96,6 +96,11 @@ requirements:
     # classes, and the record's 17th field experience_category, which an older
     # library drops (snapshot_sync.SCHEMA_VERSION); 0.6.0 refuses the payload.
     - isabelle-semantic-embedding >=0.7.0
+    # A key hashes every .thy byte from its theory up to Pure, so AFP entities
+    # are found only in the tree the payload was built from.  `==` takes every
+    # build of that version and no other (isabelle-afp gives a changed tree a
+    # new version).
+    - isabelle-afp ==2026.10.26
   # rattler-build's name for conda-build's `run_constrained` (the first
   # dispatch failed on the old spelling).
   run_constraints:
@@ -141,8 +146,10 @@ about:
 
     Data only -- no code.  The one link hook drops cached embedding vectors
     that the replaced database supplied the text for, so the new text and its
-    vectors cannot disagree; it downloads nothing.  The single dependency is
-    the floor on the isabelle-semantic-embedding library that can read the
-    layered payload.
+    vectors cannot disagree; it downloads nothing.  It depends on the
+    isabelle-semantic-embedding library that can read the layered payload, and
+    on isabelle-afp 2026.10.26, the AFP it was built from: AFP entities are
+    found only in theories of that exact tree loaded from a heap, so build the
+    AFP sessions you use.
   license: LGPL-2.1-or-later
   repository: https://github.com/xqyww123/Isabelle_Semantic_Embedding

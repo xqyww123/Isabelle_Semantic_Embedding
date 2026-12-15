@@ -276,14 +276,15 @@ jobs:
                                f"rebuild with --build-num {build}, or dispatch with build_number={idx.get('build_number')}")
           deps = idx.get("depends", [])
           print("depends =", deps)
-          # Exactly ONE dependency: the reader-library floor (user decision
-          # 2026-07-26) -- a pre-layered library ignores the payload silently.
+          # Exactly two dependencies: the reader-library floor (user decision
+          # 2026-07-26) -- a pre-layered library ignores the payload silently --
+          # and the AFP the payload was built from (owner, 2026-12-15).
           names = sorted(re.split(r"[ <>=!]", d, 1)[0] for d in deps)
-          if names != ["isabelle-semantic-embedding"]:
-              raise SystemExit(f"::error::expected exactly the isabelle-semantic-embedding floor, got {deps}")
+          if names != ["isabelle-afp", "isabelle-semantic-embedding"]:
+              raise SystemExit(f"::error::expected exactly the isabelle-semantic-embedding floor and isabelle-afp, got {deps}")
           if idx.get("subdir") != "noarch":
               raise SystemExit(f"::error::expected noarch, got {idx.get('subdir')}")
-          print(f"  OK  noarch, exactly the one post-link hook, the reader-library floor, payload present, "
+          print(f"  OK  noarch, exactly the one post-link hook, the reader-library floor and isabelle-afp, payload present, "
                 f"version {version} build {build}")
           PY
 
