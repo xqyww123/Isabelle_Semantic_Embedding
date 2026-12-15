@@ -750,14 +750,16 @@ class _Semantic_DB:
             yield k, bytes(cur.value())
             ok = cur.next()
 
-    def iter_items(self, prefix: bytes = b"") -> 'Iterator[tuple[bytes, bytes]]':
+    def iter_items(self, prefix: bytes = b"", *, include_system: bool = True,
+                   ) -> 'Iterator[tuple[bytes, bytes]]':
         """THE merged layered iteration (plan §3.1): a two-way sorted merge of the
         user and system layers, in key order.  On equal keys the user value wins,
         and a user TOMBSTONE emits nothing -- shadowing and deletion ride the same
         merge.  Raw values; callers decode.  Both read transactions stay open for
         the whole walk, so the usual iter_entity_records caveat applies: build
-        what you need from the yielded values, do not re-enter the store."""
-        sys_env = self._ensure_system_env()
+        what you need from the yielded values, do not re-enter the store.
+        ``include_system=False`` walks the user layer alone."""
+        sys_env = self._ensure_system_env() if include_system else None
         with self._ensure_env().begin() as utxn:
             if sys_env is None:
                 for k, v in self._bounded_cursor(utxn, prefix):
@@ -780,10 +782,10 @@ class _Semantic_DB:
                         yield s
                         s = next(siter, None)
 
-    def _iter_entity_items(self) -> 'Iterator[tuple[bytes, bytes]]':
+    def _iter_entity_items(self, include_system: bool = True) -> 'Iterator[tuple[bytes, bytes]]':
         """``iter_items()`` restricted to entity keys (longer than 16 bytes): no
         theory-status key, no COUNTER_KEY."""
-        for k, v in self.iter_items():
+        for k, v in self.iter_items(include_system=include_system):
             if len(k) > 16:
                 yield k, v
 
@@ -808,17 +810,18 @@ class _Semantic_DB:
                 continue
             yield k, rec
 
-    def iter_interpreted_keys(self, kinds: 'set | None' = None) -> 'Iterator[universal_key]':
+    def iter_interpreted_keys(self, kinds: 'set | None' = None, *,
+                              include_system: bool = True) -> 'Iterator[universal_key]':
         """Yield the key of every record that has an interpretation, as visible in
         the LAYERED store (user shadows system; tombstones yield nothing), in ONE
         read txn per layer and in key order.  ``kinds`` restricts to those
-        EntityKinds.
+        EntityKinds, ``include_system=False`` to the user layer.
 
         No Record is built (``_interpreted_kind``): this is the whole-DB
         enumeration the vector completion drives off, and decoding 1.45M records
         to keep their keys cost 15 of its 18 seconds."""
         wanted = None if kinds is None else {int(k) for k in kinds}
-        for k, v in self._iter_entity_items():
+        for k, v in self._iter_entity_items(include_system):
             kind = self._interpreted_kind(v)
             if kind is not None and (wanted is None or kind in wanted):
                 yield k
@@ -2761,7 +2764,8 @@ class Semantic_Vector_Store(Vector_Store):
             self.mark_thy_embedded(thy_key, stamp=stamp)
 
 
-def _collect_embed_candidates(kinds: 'set | None' = None) -> 'list[bytes]':
+def _collect_embed_candidates(kinds: 'set | None' = None, *,
+                              include_system: bool = True) -> 'list[bytes]':
     """The key of every interpreted record.  Keys only: ``complete_vector_store``
     fetches the records of the keys it will embed.
 
@@ -2789,8 +2793,9 @@ def _collect_embed_candidates(kinds: 'set | None' = None) -> 'list[bytes]':
     semantics.lmdb (see Semantic_DB.iter_interpreted_keys).
 
     ``kinds``: if given, restrict to these EntityKinds (e.g. {EXPERIENCE} for the §5
-    experience-vector migration); default None = all kinds."""
-    return list(Semantic_DB.iter_interpreted_keys(kinds))
+    experience-vector migration); default None = all kinds.
+    ``include_system=False``: the records of the user layer alone."""
+    return list(Semantic_DB.iter_interpreted_keys(kinds, include_system=include_system))
 
 
 async def complete_vector_store(
@@ -3064,8 +3069,12 @@ async def _contains(arg: Any, connection: Connection) -> list[bool]:
 
 @isabelle_remote_procedure("Semantic_Embedding.embed_all_missing")
 async def _embed_all_missing(arg: Any, connection: Connection) -> None:
-    """Whole-DB vector completion for the connection's configured embedding model:
-    the embed phase of run_semantic_interpretation (Tools/interpret_command.ML).
+    """Embed the records of the USER layer that have no vector, for the connection's
+    configured embedding model: the embed phase of run_semantic_interpretation
+    (Tools/interpret_command.ML).  Not the system DB's records: it ships the AFP's
+    without vectors, over a million, which a query computes when it needs them, and the
+    purge of a data update deletes exactly those
+    (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md §3.5).
     Reporting goes through writeln, not tracing -- the same editor_tracing_messages
     rationale as interpretation progress (Tools/semantic_store.ML)."""
     # Function-local on purpose: semantic_interpretation imports from this module at
@@ -3078,7 +3087,7 @@ async def _embed_all_missing(arg: Any, connection: Connection) -> None:
         # version-less base_url, unknown driver): mark them so ML renders the one
         # actionable line without the traceback (Semantic_Store.extract_user_error).
         raise RuntimeError(USER_ERROR_MARKER + str(e)) from e
-    candidates = _collect_embed_candidates()
+    candidates = _collect_embed_candidates(include_system=False)
     verbose = bool(await connection.config_lookup("Semantic_Store_verbose"))
 
     async def report(msg: str) -> None:

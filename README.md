@@ -77,6 +77,8 @@ end
 
 Be aware that interpretation and embedding together can take a long time; please let the run finish. If you do interrupt it, most intermediate results are saved, and the next run resumes rather than starting from scratch.
 
+The command also computes the embeddings that are still missing for the entities interpreted on your machine, but not those of the prebuilt database, which a search computes when it needs them (§3.1). To complete the whole database, run `isabelle-semantics embed`, which asks before it starts.
+
 
 ## 5. Configuring the embedding provider
 

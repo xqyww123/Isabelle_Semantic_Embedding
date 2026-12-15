@@ -135,11 +135,11 @@ signature SEMANTIC_STORE = sig
   val backfill_cone : theory list -> backfill_report
   val string_of_backfill_report : backfill_report -> string
 
-  (* Whole-DB vector completion: embed every interpreted record that has no vector in
-     the store of the connection's configured embedding model (config option >
-     Isabelle env > host env > default; _resolve_embedding_config in semantics.py).
-     Missing-only (presence-based); progress is reported Python-side via writeln.
-     The context serves the per-command Config.lookup callback. *)
+  (* Embed every interpreted record of the user's own database (not those that only the
+     prebuilt one holds) that has no vector in the store of the connection's configured
+     embedding model (config option > Isabelle env > host env > default;
+     _resolve_embedding_config in semantics.py).  Progress is reported Python-side via
+     writeln.  The context serves the per-command Config.lookup callback. *)
   val embed_all_missing : Context.generic -> unit
 
   (* Remove all LMDB entries whose theory hashes are non-persistent

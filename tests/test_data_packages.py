@@ -439,6 +439,33 @@ def test_the_purge_keeps_only_what_the_user_interpreted(installed, provider):
     assert [k for k in OF_AFP if k in store] == [C_AFP]
 
 
+def test_the_embed_phase_completes_the_users_records_only(installed, provider):
+    """run_semantic_interpretation's: not the AFP's, which the data package leaves out."""
+    installed(False)
+    mine = const(LIST, "mine")
+    S.Semantic_DB[mine] = rec("List.mine", None, text="A new entity.")
+    S.Semantic_DB[C_AFP] = RECORDS[C_AFP]._replace(interpretation="The user's own text.")
+    store = open_store(provider)
+
+    class Caller(Connection):
+        async def semantic_vector_store(self):
+            return store
+
+        async def config_lookup(self, name, ctxt=None):
+            return None
+
+        async def writeln(self, msg):
+            pass
+    asyncio.run(S._embed_all_missing(None, Caller()))
+    own = {mine, C_AFP}
+    assert sorted(provider.sent) == sorted(document_text_of(S.Semantic_DB[k]) for k in own)
+    assert S.purge_vectors_without_a_user_record() == 0
+    provider.sent.clear()
+    asyncio.run(S._embed_all_missing(None, Caller()))
+    assert provider.sent == []
+    assert set(S._collect_embed_candidates()) == OF_DATA | OF_AFP | {mine}    # the command line's
+
+
 def test_the_hint_for_a_request_that_is_too_large(provider):
     class Response:
         status_code = 413

@@ -3,8 +3,9 @@
 Outer-syntax command driving Semantic_Store interpretation, with an interactive
 confirmation before any LLM work starts.  After interpretation (and on the
 nothing-to-interpret path) it also completes the vector store:
-Semantic_Store.embed_all_missing embeds every interpreted record in the whole DB
-still missing a vector for the configured embedding model.
+Semantic_Store.embed_all_missing embeds every interpreted record of the user's own
+database, not those that only the prebuilt one holds, still missing a vector for the
+configured embedding model.
 
 Frontend behavior (DIALOGUE_RESPONDER_DETECTION_PLAN.md section 2.6).  The
 confirmation dialog blocks on Active.dialog.  Two frontends can answer one:
@@ -81,9 +82,9 @@ fun run (force : bool) names state =
     val (work_names, n) = Semantic_Store.dry_run force false roots
     val m = length work_names
 
-    (* Phase 2: whole-DB vector completion (missing-only) for the configured embedding
-       model.  Runs after a successful interpretation run AND on the nothing-to-
-       interpret path, so the command always leaves the vector store complete.
+    (* Phase 2: vector completion (missing-only) of the user's own records for the
+       configured embedding model.  Runs after a successful interpretation run AND on the
+       nothing-to-interpret path, so the command always leaves them complete.
        Interrupting is safe: vectors are committed per 256-batch and the scan is
        presence-based, so a re-run resumes.  A failure fails the command — the
        interpretation results are already durable in LMDB; a recognisable failure
@@ -124,7 +125,8 @@ fun run (force : bool) names state =
           listing, "\n",
           "The run interprets these and, where a meaning changed, their dependents.\n",
           "This calls the LLM: it may take a long time and cost money.\n",
-          "Afterwards, missing vector embeddings are computed as well (embedding API; far cheaper)."]
+          "Afterwards, the missing vector embeddings of the entities interpreted on this machine\n\
+          \are computed as well (embedding API; far cheaper)."]
         (* roots, NOT work: interpret_with_parallel re-derives the cone itself and needs
            the interpreted ancestors as relay nodes. *)
         (* `Context.Proof ctxt`, not a root: the roots may be other theories, and
