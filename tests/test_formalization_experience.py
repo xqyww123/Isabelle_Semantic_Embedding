@@ -386,6 +386,52 @@ def test_any_other_failure_escapes(world, monkeypatch):
         write(world, "formalization", "b", "When b.")
 
 
+# --- removing an experience removes its older records (the owner, 2026-12-15) -------
+
+def moved_chain(conn, name="moved", when="Same situation."):
+    """A proof experience moved twice by the cross-version move: its records under
+    three generations' keys, each later one naming the one before in migrated_from."""
+    keys, previous = [], None
+    for gen in (b"\x31", b"\x32", b"\x33"):
+        key = bytes(gen * 16) + bytes([int(EntityKind.EXPERIENCE)]) + bytes(15)
+        rec = exp_record("proof", name, when, consts=[("Tst.A", bytes(gen * 16))])
+        run(ES.put_experience(conn.store, key, rec._replace(migrated_from=previous)))
+        keys.append(key)
+        previous = key
+    return keys
+
+
+def test_delete_experience_removes_its_older_records(world):
+    k1, k2, k3 = moved_chain(world)
+    p, g, f = store_both(world)
+    ES.delete_experience(k3)
+    assert S.Semantic_DB.contains([k1, k2, k3, p, g, f]) == [False, False, False, True, True, True]
+    assert not {k1, k2, k3} & Experience_Index.all_keys()
+    with SE._get_lmdb_env(world.store.path).begin() as txn:
+        assert [txn.get(k) for k in (k1, k2, k3)] == [b"", b"", b""]
+
+
+def test_delete_experience_goes_from_the_oldest_record(world, monkeypatch):
+    k1, k2, k3 = moved_chain(world)
+    S.Semantic_DB.delete(k2)                       # a record of the chain already gone
+    order: list = []
+    monkeypatch.setattr(ES, "_delete_one", order.append)
+    ES.delete_experience(k3)
+    assert order == [k3]                           # the walk stops at the missing record
+    k0 = moved_chain(world, "other", "Other situation.")
+    order.clear()
+    ES.delete_experience(k0[2])
+    assert order == k0                             # the oldest first, the named key last
+
+
+def test_replacing_a_moved_experience_removes_its_older_records(world):
+    k1, k2, k3 = moved_chain(world, "moved", "Same situation.")
+    outcome, _, _ = write(world, "proof", "moved", "Same situation.", "Better.",
+                          created={"moved": k3})
+    assert isinstance(outcome, ES.Updated)
+    assert S.Semantic_DB.contains([k1, k2, k3, outcome.key]) == [False, False, False, True]
+
+
 # --- §3.6: removing by hand ----------------------------------------------------------
 
 def use_cli_paths(monkeypatch, cache):  # noqa: F811

@@ -90,7 +90,27 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
 
 
 def delete_experience(key: 'universal_key') -> None:
-    """Remove the experience ``key`` from EVERY store: its record, its vector in each
+    """Remove the experience ``key`` and every older record of it -- the records its
+    ``migrated_from`` chain names -- from every store (the owner, 2026-12-15).  A
+    cross-version move keeps the old record and lists only its later copy; removing
+    the copy alone would let the old record be listed again and copied anew by the
+    next migrating collect, undoing the removal.
+
+    The oldest record goes first and ``key`` last, so a removal stopped halfway is
+    finished by calling this again on ``key``."""
+    chain = [key]
+    rec = Semantic_DB[key]
+    while rec is not None and rec.migrated_from is not None and rec.migrated_from not in chain:
+        older = rec.migrated_from
+        rec = Semantic_DB[older]
+        if rec is not None:
+            chain.append(older)
+    for uk in reversed(chain):
+        _delete_one(uk)
+
+
+def _delete_one(key: 'universal_key') -> None:
+    """Remove the one record ``key`` from EVERY store: its record, its vector in each
     model's ``vector_*.lmdb``, and its availability-index entry.
 
     Vectors are purged from all models (not just the active one): experience keys are
