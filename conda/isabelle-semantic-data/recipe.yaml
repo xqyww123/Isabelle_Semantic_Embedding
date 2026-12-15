@@ -1,155 +1,201 @@
 schema_version: 1
 
-# isabelle-semantic-data -- the pre-built semantic database of the AI-assisted
-# Isabelle stack, as a conda DATA package (SEMANTIC_DB_LAYERED_PLAN.md).
+# The pre-built semantic database of the AI-assisted Isabelle stack, as two conda DATA
+# packages of one version (ai-artifacts/AFP_VECTORS_PACKAGE_PLAN.md, SEMANTIC_DB_LAYERED_PLAN.md):
 #
-# The payload is the read-only "system" layer of the layered semantic DB:
-# extracted LMDB stores plus a MANIFEST.json, produced by `isabelle-semantics
-# export` over the Hugging Face dev-sync snapshot (release-semantic-db.yml).
-# The read facade in isabelle-semantic-embedding discovers it at
-# $PREFIX/share/isabelle-semantic-data/ and layers it under the user's
-# writable DB; user machines never merge it and never write to it.
+#   isabelle-semantic-data           all records, and the embedding vectors of Isabelle's
+#                                    own libraries
+#   isabelle-semantic-data-vec-afp   the vectors of the AFP's records, which the library
+#                                    otherwise computes when a query first needs them
 #
-# ONE link hook, and only one (amending the earlier "deliberately hook-less",
-# plan L2).  The stores are openable in place, so the PAYLOAD needs nothing at
-# link time; what needs something is the USER's cache.  When this package
-# replaces an older payload, the user's vector store may still hold vectors it
-# computed from the OLD payload's text -- and for a model this payload ships no
-# vector store for, nothing downstream can ever tell those apart from legitimate
-# ones (VECTOR_INVALIDATION_PLAN §7).  The post-link hook is the one moment when
-# the question is answerable for free: it fires exactly when the payload changes
-# and before any process can read it, so no created_at needs remembering, no
-# marker file exists to go stale, and no process pays a per-read check.
+# The payloads are the read-only "system" layer of the layered semantic DB: extracted LMDB
+# stores plus a MANIFEST.json each, produced by one `isabelle-semantics export` over the
+# Hugging Face dev-sync snapshot (RELEASE.md).  The read facade in
+# isabelle-semantic-embedding discovers the first at $PREFIX/share/isabelle-semantic-data/
+# and the second in its subdirectory vec-afp/, and layers them under the user's writable
+# DB; user machines never merge them and never write to them.
+#
+# ONE link hook, the data package's (amending the earlier "deliberately hook-less", plan
+# L2).  The stores are openable in place, so the PAYLOAD needs nothing at link time; what
+# needs something is the USER's cache.  When this package replaces an older payload, the
+# user's vector store still holds the vectors it computed from the OLD payload's text --
+# every one of the AFP's without the add-on -- and nothing downstream can tell those apart
+# from legitimate ones (VECTOR_INVALIDATION_PLAN §7).  The post-link hook fires exactly when
+# the payload changes, so no created_at needs remembering, no marker file exists to go
+# stale, and no process pays a per-read check.  It misses a process that still runs on the
+# replaced payload, hence the restart line it prints.  The add-on changes no text and has
+# no hook.
 #
 # The hook may call our own console script because the dependency edge below is
 # one-way: conda links isabelle-semantic-embedding FIRST, so
 # $PREFIX/bin/isabelle-semantics is guaranteed present.  It still fetches
 # nothing (L19 -- no automatic download anywhere).
 #
-# It carries two dependencies.  A floor on the library that reads it (user
-# decision 2026-07-26, amending the earlier dependency-less wording): a
-# pre-layered library would ignore the payload silently, so installing the data
-# must pull a reader that can actually see it.  The edge is one-way (the
-# library deliberately does NOT depend on the data, L3: the library stays lean;
-# `isabelle-ai` carries the batteries), so no cycle.  And the AFP the payload
-# was built from, exactly (owner, 2026-12-15): see its line below.
-#
 # Version = YYYY.MM.DD.HHMM (UTC): SEMANTIC_DATA_VERSION is version_of_created_at
-# of the payload manifest's created_at (plan L15; the manifest is the single clock).
+# of the payload manifests' created_at (plan L15; the manifest is the single clock).
 # The build number is a packaging revision only.
 
 context:
   version: ${{ env.get("SEMANTIC_DATA_VERSION") }}
 
-package:
+recipe:
   name: isabelle-semantic-data
   version: ${{ version }}
 
-# No `source:`.  The exported payload directory is handed to the build script by
-# path (SEMANTIC_DATA_PAYLOAD, script.env below) and MOVED into the prefix.  A `source: path:` would make rattler-build copy the
-# whole tree into its work directory first, and with a 17 GB vector store that
-# extra copy is what ran the runner out of disk (isabelle-packaging-ci run 37557142231).
+# No `source:`.  SEMANTIC_DATA_EXPORT is the output directory of the export, which holds one
+# payload per package under the package's name; each output MOVES its own into the prefix (a
+# rename on the same filesystem).  A `source: path:` would make rattler-build copy the tree
+# into its work directory first.
 
 build:
   number: ${{ env.get("SEMANTIC_DATA_BUILD_NUMBER", default="0") }}
-  # noarch: generic -- LMDB stores are platform-independent data, and there is
-  # no Python ABI story to claim.
-  noarch: generic
-  script:
-    env:
-      SEMANTIC_DATA_PAYLOAD: ${{ env.get("SEMANTIC_DATA_PAYLOAD") }}
-    content:
-      - mkdir -p "$PREFIX/share"
-      # The payload is single-use: moved, not copied (a rename on the same
-      # filesystem, no second 17 GB).
-      - mv "$SEMANTIC_DATA_PAYLOAD" "$PREFIX/share/isabelle-semantic-data"
-      # BOTH hook files, unconditionally.  This is noarch: conda picks by the
-      # RUNNING platform and returns success IN SILENCE when the file is absent,
-      # so a .sh-only package would install cleanly on Windows and simply never
-      # purge anything.  The .bat must be CRLF, and both must exit 0 on every
-      # path: a nonzero post-link makes conda roll the whole install back
-      # (measured, isabelle-packaging-ci run 29637825807) -- which would trade a
-      # stale vector cache for losing the database altogether.
-      #
-      # `isabelle-semantics post-install-system-db` is itself written to exit 0
-      # unconditionally; the `exit 0` here is the second belt, for the case where
-      # the console script cannot be executed at all.
-      - mkdir -p "$PREFIX/bin" "$PREFIX/Scripts"
-      - |
-        cat > "$PREFIX/bin/.isabelle-semantic-data-post-link.sh" <<'HOOK'
-        #!/bin/bash
-        "$PREFIX/bin/isabelle-semantics" post-install-system-db
-        exit 0
-        HOOK
-      - chmod +x "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
-      - |
-        printf '@echo off\r\ncall "%%PREFIX%%\\Scripts\\isabelle-semantics.exe" post-install-system-db\r\nexit /b 0\r\n' \
-          > "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
 
-requirements:
-  run:
-    # (Superseded floor, kept for the record: >=0.6.0 was the first library on
-    # Isabelle2026, the generation this payload is built for (owner, 2026-12-13);
-    # an Isabelle2025-2 install keeps the previous package.  The layered read
-    # facade itself dates from 0.3.0.)
-    # >=0.7.0, not >=0.6.0: snapshot format "3" -- the key scheme that counts sort
-    # classes, and the record's 17th field experience_category, which an older
-    # library drops (snapshot_sync.SCHEMA_VERSION); 0.6.0 refuses the payload.
-    - isabelle-semantic-embedding >=0.7.0
-    # A key hashes every .thy byte from its theory up to Pure, so AFP entities
-    # are found only in the tree the payload was built from.  `==` takes every
-    # build of that version and no other (isabelle-afp gives a changed tree a
-    # new version).
-    - isabelle-afp ==2026.10.26
-  # rattler-build's name for conda-build's `run_constrained` (the first
-  # dispatch failed on the old spelling).
-  run_constraints:
-    # NOT a dependency (the data is useful without the agent) — but IF
-    # isabelle-minilang is installed it must be >=0.6.0: older minilang
-    # imports the embedding library's deleted r2_sync module on every
-    # `by aoa`, and the floor above would upgrade the library out
-    # from under it (2026-07-26 round-2 review, critical).
-    - isabelle-minilang >=0.6.0
+outputs:
+  - package:
+      name: isabelle-semantic-data
+    build:
+      # noarch: generic -- LMDB stores are platform-independent data, and there is
+      # no Python ABI story to claim.
+      noarch: generic
+      script:
+        env:
+          SEMANTIC_DATA_EXPORT: ${{ env.get("SEMANTIC_DATA_EXPORT") }}
+        content:
+          - mkdir -p "$PREFIX/share"
+          - mv "$SEMANTIC_DATA_EXPORT/isabelle-semantic-data" "$PREFIX/share/isabelle-semantic-data"
+          # BOTH hook files, unconditionally.  This is noarch: conda picks by the
+          # RUNNING platform and returns success IN SILENCE when the file is absent,
+          # so a .sh-only package would install cleanly on Windows and simply never
+          # purge anything.  The .bat must be CRLF, and both must exit 0 on every
+          # path: a nonzero post-link makes conda roll the whole install back
+          # (measured, isabelle-packaging-ci run 29637825807) -- which would trade a
+          # stale vector cache for losing the database altogether.
+          #
+          # `isabelle-semantics post-install-system-db` is itself written to exit 0
+          # unconditionally; the `exit 0` here is the second belt, for the case where
+          # the console script cannot be executed at all.
+          #
+          # conda hides what a link script prints, and shows what it appends to
+          # $PREFIX/.messages.txt (as the `isabelle` recipe does).
+          - mkdir -p "$PREFIX/bin" "$PREFIX/Scripts"
+          - |
+            cat > "$PREFIX/bin/.isabelle-semantic-data-post-link.sh" <<'HOOK'
+            #!/bin/bash
+            {
+              echo
+              "$PREFIX/bin/isabelle-semantics" post-install-system-db
+              echo "The semantic database was installed. Restart Isabelle, and any RPC host or REPL server that you started yourself, to use it."
+            } >> "$PREFIX/.messages.txt" 2>&1
+            exit 0
+            HOOK
+          - chmod +x "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
+          - |
+            printf '%s\r\n' \
+              '@echo off' \
+              '>>"%PREFIX%\.messages.txt" echo.' \
+              '>>"%PREFIX%\.messages.txt" 2>&1 call "%PREFIX%\Scripts\isabelle-semantics.exe" post-install-system-db' \
+              '>>"%PREFIX%\.messages.txt" echo The semantic database was installed. Restart Isabelle, and any RPC host or REPL server that you started yourself, to use it.' \
+              'exit /b 0' \
+              > "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
 
-tests:
-  - script:
-      # A data package's only failure mode is a payload that is not there.
-      - test -f "$PREFIX/share/isabelle-semantic-data/MANIFEST.json"
-      - test -f "$PREFIX/share/isabelle-semantic-data/semantics.lmdb/data.mdb"
-      # Both hooks present, the .bat really CRLF, and neither fetching anything.
-      - test -x "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
-      - test -f "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
-      - grep -q 'post-install-system-db' "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
-      # A literal CR from printf, not bash's $'\r': the test script is not
-      # guaranteed to be bash, and an unsupported quoting form would make this
-      # check pass vacuously -- the exact shape of a fix that looks applied.
-      - CR=$(printf '\r'); grep -q "$CR" "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
-      - grep -q 'exit 0' "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
-      # L19 stands: the hook cleans the local cache, it never downloads.
-      - "! grep -qE ' pull|curl|wget' \"$PREFIX/bin/.isabelle-semantic-data-post-link.sh\""
+    requirements:
+      run:
+        # The library that reads the payload.  >=0.8.0, not >=0.7.0: 0.7.0 reads snapshot
+        # format "3" as well, but not the add-on, and its run_semantic_interpretation
+        # would embed every record of the AFP through the user's API.  The edge is one-way
+        # (the library deliberately does NOT depend on the data, L3: the library stays
+        # lean; `isabelle-ai` carries the batteries), so no cycle.
+        - isabelle-semantic-embedding >=0.8.0
+        # A key hashes every .thy byte from its theory up to Pure, so AFP entities
+        # are found only in the tree the payload was built from.  `==` takes every
+        # build of that version and no other (isabelle-afp gives a changed tree a
+        # new version).
+        - isabelle-afp ==2026.10.26
+      # rattler-build's name for conda-build's `run_constrained` (the first
+      # dispatch failed on the old spelling).
+      run_constraints:
+        # NOT a dependency (the data is useful without the agent) — but IF
+        # isabelle-minilang is installed it must be >=0.6.0: older minilang
+        # imports the embedding library's deleted r2_sync module on every
+        # `by aoa`, and the floor above would upgrade the library out
+        # from under it (2026-07-26 round-2 review, critical).
+        - isabelle-minilang >=0.6.0
 
-about:
-  homepage: https://github.com/xqyww123/Isabelle_Semantic_Embedding
-  summary: "Pre-built semantic database for the AI-assisted Isabelle stack (read-only system layer)"
-  description: |
-    The pre-built semantic database of the AI-assisted Isabelle stack:
-    semantic interpretations (deformalizations) of Isabelle/HOL entities,
-    their embedding vectors, and the experience index, as extracted LMDB
-    stores.
+    tests:
+      - script:
+          # A data package's only failure mode is a payload that is not there.
+          - test -f "$PREFIX/share/isabelle-semantic-data/MANIFEST.json"
+          - test -f "$PREFIX/share/isabelle-semantic-data/semantics.lmdb/data.mdb"
+          - test ! -e "$PREFIX/share/isabelle-semantic-data/vec-afp"
+          # Both hooks present, the .bat really CRLF, and neither fetching anything.
+          - test -x "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
+          - test -f "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
+          - grep -q 'post-install-system-db' "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
+          # A literal CR from printf, not bash's $'\r': the test script is not
+          # guaranteed to be bash, and an unsupported quoting form would make this
+          # check pass vacuously -- the exact shape of a fix that looks applied.
+          - CR=$(printf '\r'); grep -q "$CR" "$PREFIX/Scripts/.isabelle-semantic-data-post-link.bat"
+          - grep -q 'exit 0' "$PREFIX/bin/.isabelle-semantic-data-post-link.sh"
+          # L19 stands: the hook cleans the local cache, it never downloads.
+          - "! grep -qE ' pull|curl|wget' \"$PREFIX/bin/.isabelle-semantic-data-post-link.sh\""
 
-    This is the read-only "system" layer of the layered semantic DB.  The
-    isabelle-semantic-embedding library discovers it at
-    share/isabelle-semantic-data/ and layers it under the user's writable
-    database: local work always wins, deletions mask system records, and
-    nothing here is ever modified in place.  Updating means updating this
-    package.
+    about:
+      homepage: https://github.com/xqyww123/Isabelle_Semantic_Embedding
+      summary: "Pre-built semantic database for the AI-assisted Isabelle stack (read-only system layer)"
+      description: |
+        The pre-built semantic database of the AI-assisted Isabelle stack:
+        semantic interpretations (deformalizations) of the entities of
+        Isabelle2026 and the AFP, the embedding vectors of those of Isabelle's
+        own libraries, and the experience index, as extracted LMDB stores.
 
-    Data only -- no code.  The one link hook drops cached embedding vectors
-    that the replaced database supplied the text for, so the new text and its
-    vectors cannot disagree; it downloads nothing.  It depends on the
-    isabelle-semantic-embedding library that can read the layered payload, and
-    on isabelle-afp 2026.10.26, the AFP it was built from: AFP entities are
-    found only in theories of that exact tree loaded from a heap, so build the
-    AFP sessions you use.
-  license: LGPL-2.1-or-later
-  repository: https://github.com/xqyww123/Isabelle_Semantic_Embedding
+        The vectors of the AFP's entities are in the package
+        isabelle-semantic-data-vec-afp.  Without it they are computed, through
+        the user's embedding API, when a query first needs them.  Versions of
+        this package up to 2026.12.13.1540 contained them.
+
+        This is the read-only "system" layer of the layered semantic DB.  The
+        isabelle-semantic-embedding library discovers it at
+        share/isabelle-semantic-data/ and layers it under the user's writable
+        database: local work always wins, deletions mask system records, and
+        nothing here is ever modified in place.  Updating means updating this
+        package.
+
+        Data only -- no code.  The one link hook drops cached embedding vectors
+        that the replaced database supplied the text for, so the new text and its
+        vectors cannot disagree; it downloads nothing.  It depends on the
+        isabelle-semantic-embedding library that can read the layered payload, and
+        on isabelle-afp 2026.10.26, the AFP it was built from: AFP entities are
+        found only in theories of that exact tree loaded from a heap, so build the
+        AFP sessions you use.
+      license: LGPL-2.1-or-later
+      repository: https://github.com/xqyww123/Isabelle_Semantic_Embedding
+
+  - package:
+      name: isabelle-semantic-data-vec-afp
+    build:
+      noarch: generic
+      script:
+        env:
+          SEMANTIC_DATA_EXPORT: ${{ env.get("SEMANTIC_DATA_EXPORT") }}
+        content:
+          - mkdir -p "$PREFIX/share/isabelle-semantic-data"
+          - mv "$SEMANTIC_DATA_EXPORT/isabelle-semantic-data-vec-afp" "$PREFIX/share/isabelle-semantic-data/vec-afp"
+    requirements:
+      run:
+        # Vectors of exactly these records.  The version alone: every export is a new one.
+        - isabelle-semantic-data ==${{ version }}
+    tests:
+      - script:
+          - test -f "$PREFIX/share/isabelle-semantic-data/vec-afp/MANIFEST.json"
+    about:
+      homepage: https://github.com/xqyww123/Isabelle_Semantic_Embedding
+      summary: "The AFP's embedding vectors for isabelle-semantic-data"
+      description: |
+        The embedding vectors (Qwen3-Embedding-8B) of the AFP's entities in the
+        package isabelle-semantic-data.  Without this package they are computed,
+        through the user's embedding API, when a query first needs them.
+
+        To update, name both packages: some versions of conda update nothing when
+        only one of them is named.
+      license: LGPL-2.1-or-later
+      repository: https://github.com/xqyww123/Isabelle_Semantic_Embedding
