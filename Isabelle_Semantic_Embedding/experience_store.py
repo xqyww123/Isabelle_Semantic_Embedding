@@ -30,6 +30,7 @@ from .experience_index import Experience_Index
 from .document_text import document_text_of
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from Isabelle_RPC_Host import Connection
     from Isabelle_RPC_Host.universal_key import universal_key
     from .semantics import Semantic_Vector_Store
@@ -70,6 +71,10 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
     is absorbed: the record and the index are written, and the next search embeds
     the experience (``_auto_embed``).  Every other exception of the embed escapes.
 
+    Overwriting a record under ``key`` keeps its ``migrated_from``: the key is
+    computed from the content, so it is the same experience, and cutting the
+    chain would let its older records be listed again (``delete_experience``).
+
     Raises ValueError when ``rec`` has no embeddable document text (no
     interpretation, or a proof experience with no ``goal_patterns``).  Kept from
     the embed-first design, and still right under the new order: a record that
@@ -81,6 +86,9 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
         raise ValueError(
             f"refusing to store experience {rec.name!r}: it has no embeddable document "
             f"text (no interpretation, or a proof experience with no goal_patterns)")
+    old = Semantic_DB[key]
+    if old is not None and rec.migrated_from is None:
+        rec = rec._replace(migrated_from=old.migrated_from)
     Semantic_DB[key] = rec
     Experience_Index.add(key, [h for _, h in (rec.theory_constituents or [])])
     try:
@@ -98,15 +106,23 @@ def delete_experience(key: 'universal_key') -> None:
 
     The oldest record goes first and ``key`` last, so a removal stopped halfway is
     finished by calling this again on ``key``."""
+    for uk in reversed(migrated_from_chain(key, Semantic_DB.__getitem__)):
+        _delete_one(uk)
+
+
+def migrated_from_chain(key: 'universal_key',
+                        get: 'Callable[[universal_key], SemanticRecord | None]',
+                        ) -> 'list[universal_key]':
+    """``key`` and the older records its ``migrated_from`` chain names, newest
+    first, as far as ``get`` (a record or None) finds them."""
     chain = [key]
-    rec = Semantic_DB[key]
+    rec = get(key)
     while rec is not None and rec.migrated_from is not None and rec.migrated_from not in chain:
         older = rec.migrated_from
-        rec = Semantic_DB[older]
+        rec = get(older)
         if rec is not None:
             chain.append(older)
-    for uk in reversed(chain):
-        _delete_one(uk)
+    return chain
 
 
 def _delete_one(key: 'universal_key') -> None:

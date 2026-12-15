@@ -19,7 +19,7 @@ import Isabelle_Semantic_Embedding.experience_store as ES
 import Isabelle_Semantic_Embedding.semantic_embedding as SE
 import Isabelle_Semantic_Embedding.semantics as S
 import Isabelle_Semantic_Embedding.snapshot_sync as SS
-from Isabelle_RPC_Host.universal_key import EntityKind
+from Isabelle_RPC_Host.universal_key import EntityKind, xor_theory_prefix
 from Isabelle_Semantic_Embedding import isabelle_semantics as cli
 from Isabelle_Semantic_Embedding.document_text import document_text_of, experience_document_text
 from Isabelle_Semantic_Embedding.experience_index import _GLOBAL, Experience_Index
@@ -48,6 +48,7 @@ class FakeConnection:
 
     def __init__(self):
         self.calls: list[str] = []
+        self.read_in: list = []          # the (ctxt, patterns) of Experience.constituents
         self.constituents = [("Tst.A", A_HASH)]
         self.loaded = [A_HASH]
         self.store = None
@@ -57,6 +58,7 @@ class FakeConnection:
         self.calls.append(name)
         if name == "Experience.constituents":
             _ctxt, patterns = arg
+            self.read_in.append(arg)
             bad = [f"Could not parse pattern \"{p}\"." for p in patterns if "BAD" in p]
             return ([], bad) if bad else (self.constituents, [])
         if name == "Context.loaded_theory_hashes":
@@ -248,6 +250,16 @@ def test_an_unreadable_pattern_is_refused_with_isabelles_lines(world):
     assert stored_names("proof") == []
 
 
+def test_a_proof_experience_takes_its_theories_from_isabelle(world):
+    outcome, _, _ = write(world, "proof", "deriv", "Proving a derivative.",
+                          patterns=["DERIV ?f ?x :> ?D"])
+    assert isinstance(outcome, ES.Saved)
+    assert world.read_in == [("ctxt", ["DERIV ?f ?x :> ?D"])]
+    assert outcome.key[:16] == xor_theory_prefix([A_HASH])
+    assert S.Semantic_DB[outcome.key].theory_constituents == [("Tst.A", A_HASH)]
+    assert outcome.key in Experience_Index.user_bucket(A_HASH)
+
+
 def test_a_formalization_experience_asks_nothing_of_isabelle(world):
     world.calls.clear()
     outcome, _, created = write(world, "formalization", "card", "Stating a property of `card A`.")
@@ -422,6 +434,23 @@ def test_delete_experience_goes_from_the_oldest_record(world, monkeypatch):
     order.clear()
     ES.delete_experience(k0[2])
     assert order == k0                             # the oldest first, the named key last
+
+
+def test_an_identical_rewrite_of_a_moved_experience_keeps_its_chain(world):
+    """A write that lands on the key of a moved copy (the same content) keeps the
+    copy's migrated_from, so the older record stays unlisted and removable."""
+    old = bytes(b"\x31" * 16) + bytes([int(EntityKind.EXPERIENCE)]) + bytes(15)
+    run(ES.put_experience(world.store, old, exp_record("proof", "moved", "Same situation.")))
+    copy = ES.experience_key("proof", [("Tst.A", A_HASH)], "moved", "Same situation.",
+                             "Do this.", ["f ?x"])
+    rec = exp_record("proof", "moved", "Same situation.", consts=[("Tst.A", A_HASH)])
+    run(ES.put_experience(world.store, copy, rec._replace(migrated_from=old)))
+    Experience_Index.remove(old, [])               # as the move unlists the old record
+    outcome, _, _ = write(world, "proof", "moved", "Same situation.")
+    assert outcome == ES.Saved(copy)
+    assert S.Semantic_DB[copy].migrated_from == old
+    ES.delete_experience(copy)
+    assert S.Semantic_DB.contains([old, copy]) == [False, False]
 
 
 def test_replacing_a_moved_experience_removes_its_older_records(world):
