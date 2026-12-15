@@ -802,8 +802,64 @@ def test_a_rebuilt_index_lists_what_the_move_left_listed(cache, monkeypatch, cap
     assert S.Semantic_DB.rebuild_experience_index() == 2
     assert Experience_Index.all_keys(include_system=False) == {last, other}
 
+    # The scan rule alone: once no live record names `copy`, it is listed again.  A
+    # removal (remove by key or through a theory, delete_experience) never leaves
+    # this state, as it takes the older records with it; a bare tombstone does.
     write_user({last: S.TOMBSTONE})
     assert {k for k, _ in S.Semantic_DB.experience_entries()} == {copy, other}
+
+
+@pytest.mark.parametrize("by", ["key", "theory"])
+def test_removing_a_moved_copy_removes_the_record_it_was_moved_from(cache, monkeypatch, capsys, by):  # noqa: F811
+    # Removing an experience removes its older records too (the owner, 2026-12-15,
+    # by key; the review of 0.7.0, ruling 15, through a theory); left alone, the old
+    # record would be listed again and copied anew.
+    from Isabelle_Semantic_Embedding import isabelle_semantics as cli
+    from layered_db import reset_singletons
+    ctx = _exp_world(cache)
+    old = _experience([("Pure", P0)], b"e")
+    ctx.summary(str(cache))
+    copy = exp_key([P1], b"e")
+    assert S.Semantic_DB[copy].migrated_from == old
+    reset_singletons()          # the CLI opens the store with a plain lmdb.open
+    monkeypatch.setattr(cli, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
+    cli.cmd_remove(Namespace(identifiers=[copy.hex() if by == "key" else P1.hex()], force=True))
+    out = capsys.readouterr().out
+    if by == "key":
+        assert out.count("  experience exp_e  ") == 1      # one line per named experience
+        assert out.endswith("Removed 1 experience (with its vector and index entry).\n")
+    else:                       # the old record counts among the records only
+        assert f"      1 entities  [{P1.hex()}]" in out
+        assert out.endswith("Removed 1 theory (2 records, with their vectors and index entries).\n")
+    reset_singletons()
+    assert S.Semantic_DB.contains([old, copy]) == [False, False]
+    cli.cmd_fsck(Namespace(system=False, fix=False))
+    assert capsys.readouterr().out.endswith("All checks passed.\n")
+    S.Semantic_DB.rebuild_experience_index()
+    assert not {old, copy} & Experience_Index.all_keys(include_system=False)
+    assert _exp_world(cache).summary(str(cache)) == [
+        "Experiences: 0 moved to the new generation, 0 were already moved."]
+
+
+def test_an_identical_rewrite_of_a_moved_copy_keeps_fsck_clean(cache, monkeypatch, capsys):  # noqa: F811
+    # A write landing on the copy's own key keeps its migrated_from (put_experience),
+    # so the old record stays unlisted.
+    from Isabelle_Semantic_Embedding import isabelle_semantics as cli
+    from Isabelle_Semantic_Embedding.experience_store import put_experience
+
+    class Store:                # put_experience's last step, without a provider
+        async def embed_records(self, items, force=False):
+            return 0
+    ctx = _exp_world(cache)
+    old = _experience([("Pure", P0)], b"e")
+    ctx.summary(str(cache))
+    copy = exp_key([P1], b"e")
+    asyncio.run(put_experience(Store(), copy, S.Semantic_DB[copy]._replace(migrated_from=None)))
+    assert S.Semantic_DB[copy].migrated_from == old
+    monkeypatch.setattr(cli, "SEMANTICS_DB_PATH", str(cache / "semantics.lmdb"))
+    cli.cmd_fsck(Namespace(system=False, fix=False))
+    assert capsys.readouterr().out.endswith("All checks passed.\n")
 
 
 @pytest.mark.parametrize("site", ["_add_in", "_remove_in"])

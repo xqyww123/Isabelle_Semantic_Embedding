@@ -544,6 +544,22 @@ def test_remove_an_experience_of_the_system_layer(world, cache, monkeypatch, cap
     assert run(world.store._experience_hits([], "ctxt", "formalization")) == {}
 
 
+def test_remove_masks_an_older_record_of_the_system_layer(world, cache, monkeypatch, capsys):  # noqa: F811
+    """A copy in the user layer moved from a record of the system layer: removing the
+    copy masks that record too, and says that the installed database is touched."""
+    sys_key = system_world(cache)
+    copy = ES.experience_key("formalization", [], "copy", "When sys.", "Do this.", [])
+    rec = exp_record("formalization", "copy", "When sys.")._replace(migrated_from=sys_key)
+    run(ES.put_experience(world.store, copy, rec))
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_remove(Namespace(identifiers=[copy.hex()], force=True))
+    out = capsys.readouterr().out
+    assert "Some of these records come from the installed semantic database.\n" in out
+    assert out.endswith("Removed 1 experience (with its vector and index entry).\n")
+    reset_singletons()
+    assert S.Semantic_DB.contains([sys_key, copy]) == [False, False]
+
+
 def test_a_full_key_of_no_experience_is_refused(world, cache, monkeypatch, capsys):  # noqa: F811
     p, _, _ = store_both(world)
     use_cli_paths(monkeypatch, cache)

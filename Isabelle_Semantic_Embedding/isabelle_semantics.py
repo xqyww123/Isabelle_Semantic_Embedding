@@ -416,14 +416,20 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
     """Every key belonging to a theory hash in `resolved_set`, over BOTH layers:
     name-addressed by prefix, thm/rule/experience by constituent list, the
     16-byte theory-status key included; and every EXPERIENCE record stored at a
-    key of `experience_keys`.  Returns (keys_to_tomb, per-hash entity counts,
-    experience removals with their constituents, any_system_resident, the
-    records found at `experience_keys`).
+    key of `experience_keys`.  Every experience removed takes along the older
+    records its migrated_from chain names (the owner, 2026-12-15, for a removal
+    by key; the review of 0.7.0, ruling 15, for one through a theory): left
+    alone, an older record would be listed again and copied anew by the next
+    migrating collect.  They count among the records, not among a theory's
+    entities.  Returns (keys_to_tomb, per-hash entity counts, experience
+    removals with their constituents, any_system_resident, the records found
+    at `experience_keys`).
 
     `include_experiences=False` leaves EXPERIENCE records untouched (prune's
     scope, CHECK_OUTDATE_PLAN §10: experience retrieval walks the bucket index,
     not recomputed keys, so old-generation constituents do not strand them)."""
     from Isabelle_RPC_Host.universal_key import EntityKind
+    from Isabelle_Semantic_Embedding.experience_store import migrated_from_chain
     from Isabelle_Semantic_Embedding.semantics import Semantic_DB, record_constituent_hashes
     exp_tag = int(EntityKind.EXPERIENCE)
     del_counts: dict[bytes, int] = defaultdict(int)
@@ -431,12 +437,21 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
     exp_removals: dict[bytes, list[bytes]] = {}
     named_experiences: 'dict[bytes, SemanticRecord]' = {}
     any_system_resident = False
+    # every visible EXPERIENCE record (the user layer's wins), and those with a
+    # system copy: what the migrated_from chains are followed through
+    experiences: 'dict[bytes, SemanticRecord]' = {}
+    system_experiences: set[bytes] = set()
 
     def visit(key: bytes, val: bytes, in_system: bool) -> None:
         nonlocal any_system_resident
         is_exp = len(key) == 32 and key[16] == exp_tag
         if is_exp and not include_experiences:
             return
+        if is_exp:
+            if key not in experiences:
+                experiences[key] = Semantic_DB._decode(val)
+            if in_system:
+                system_experiences.add(key)
         if key in keys_to_tomb:
             # Already collected from the user layer — but a system-resident
             # copy at the same key IS still being masked, and the §14 Note
@@ -464,7 +479,7 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
         if is_exp:
             exp_removals[key] = sorted(consts or set())
         if named:
-            named_experiences[key] = Semantic_DB._decode(val)
+            named_experiences[key] = experiences[key]
 
     if os.path.exists(SEMANTICS_DB_PATH):
         env = lmdb.open(SEMANTICS_DB_PATH, readonly=True, lock=False)
@@ -482,6 +497,12 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
                 if key not in tombstoned_keys:
                     visit(key, bytes(val), in_system=True)
         env.close()
+    for key in list(exp_removals):
+        for older in migrated_from_chain(key, experiences.get)[1:]:
+            keys_to_tomb.add(older)
+            exp_removals[older] = sorted(
+                {h for _, h in experiences[older].theory_constituents or []})
+            any_system_resident |= older in system_experiences
     return keys_to_tomb, del_counts, exp_removals, any_system_resident, named_experiences
 
 
