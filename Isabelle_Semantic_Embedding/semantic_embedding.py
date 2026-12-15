@@ -816,7 +816,7 @@ class OpenAI_Embedding_Provider(Embedding_Provider):
 
         if conn is not None:
             await conn.tracing(
-                f"[Embedding Batch] all {len(chunks)} sub-batch(es) finished, "
+                f"[Embedding Batch] finished, sub-batches: {len(chunks)}, "
                 f"total_tokens={grand_total_tokens}")
 
         combined = np.concatenate(all_results) if len(all_results) > 1 else all_results[0]
@@ -1147,7 +1147,7 @@ def vector_store_names() -> list[str]:
 
     The cost is that a user store may be created empty for a model this machine
     never embeds with.  Accepted: the only thing that notices is `remove`'s
-    "Also cleaning N vector store(s)." count."""
+    "Also cleaning N vector stores." count."""
     from .snapshot_sync import _store_dirs, validated_system_db
     names = {s for s in _store_dirs(semantic_DB_dir()) if s.startswith("vector_")}
     sysdb = validated_system_db()

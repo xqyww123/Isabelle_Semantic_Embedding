@@ -411,9 +411,9 @@ def _check_no_legacy(semantics_path: str) -> None:
         env.close()
     if legacy:
         raise SnapshotError(
-            f"the snapshot holds {legacy} legacy theorem/rule record(s) with "
-            f"no constituent list. Purge them on the source machine "
-            f"(migrate_xor_thm_keys.py) and sync again.")
+            f"the snapshot holds {legacy} legacy theorem/rule record{'' if legacy == 1 else 's'} "
+            f"with no constituent list. Purge on the source machine (the script "
+            f"migrate_xor_thm_keys.py of this repository's commit 8ab828f^) and sync again.")
 
 
 def _check_registry_covers(sem_path: str, registry_path: str) -> None:
@@ -451,7 +451,7 @@ def _check_registry_covers(sem_path: str, registry_path: str) -> None:
         first = ", ".join(h.hex() for h in sorted(unresolved)[:5])
         raise SnapshotError(
             f"the exported registry cannot resolve {len(unresolved)} of "
-            f"{len(seen)} persistent theory prefix(es) the exported records "
+            f"{len(seen)} persistent theory prefixes that the exported records "
             f"use (first: {first}). The payload would ship records whose "
             f"theory names no consumer can recover.")
 
@@ -1102,7 +1102,7 @@ def export(outdir: str) -> dict:
             raise SnapshotError(
                 f"{n} record{' has a text' if n == 1 else 's have texts'} but no vector in "
                 f"{store} (e.g. {', '.join(k.hex() for k in without_vector[:5])}); run "
-                f"`isabelle-semantics embed` first")
+                f"`isabelle-semantics embed {model}` first")
 
     # ① the theory-hash registry (registry plan §6.3): its own branch, NOT a
     # vector store.  The layered scan supplies user-over-system.

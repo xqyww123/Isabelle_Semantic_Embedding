@@ -306,8 +306,9 @@ def cmd_list(args: argparse.Namespace) -> None:
           f"{n_removed} removed), {total_entities} entities total "
           f"(theorem/rule records are counted once per constituent theory)")
     if legacy_thm_count:
-        print(f"WARNING: {legacy_thm_count} legacy theorem/rule records without "
-              f"constituent lists (pre-XOR keys); run migrate_xor_thm_keys.py to purge them.")
+        print(f"WARNING: {_counted(legacy_thm_count, 'legacy theorem/rule record', 'legacy theorem/rule records')} "
+              f"without a constituent list (pre-XOR keys); to purge them, take the script "
+              f"migrate_xor_thm_keys.py from this repository's commit 8ab828f^.")
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +609,7 @@ def cmd_remove(args: argparse.Namespace) -> None:
 
     vec_paths = _vector_store_paths()
     if vec_paths:
-        print(f"Also cleaning {len(vec_paths)} vector store(s).")
+        print(f"Also cleaning {_counted(len(vec_paths), 'vector store', 'vector stores')}.")
 
     if not args.force:
         try:
@@ -767,9 +768,10 @@ def cmd_prune(args: argparse.Namespace) -> None:
     keys_to_tomb, del_counts, exp_removals, _sys_res, _ = _collect_removal(
         doomed, tombstoned_keys, system_sem_path, include_experiences=False)
     n_vec = len(_vector_store_paths())
-    print(f"\nWould tombstone {len(keys_to_tomb)} records across "
-          f"{len(doomed)} old generation(s)"
-          + (f"; vectors dropped from {n_vec} store(s)." if n_vec else "."))
+    records = _counted(len(keys_to_tomb), "record", "records")
+    generations_text = _counted(len(doomed), "old generation", "old generations")
+    print(f"\nWould tombstone {records} across {generations_text}"
+          + (f"; vectors dropped from {_counted(n_vec, 'store', 'stores')}." if n_vec else "."))
 
     if not args.apply:
         print(_loud("This was a DRY RUN: the listing above only shows what "
@@ -794,7 +796,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
     if not args.no_backup:
         _prune_backup()
     _execute_removal(keys_to_tomb, exp_removals)
-    print(f"Pruned {len(doomed)} old generation(s): {len(keys_to_tomb)} records "
+    print(f"Pruned {generations_text}: {records} "
           f"tombstoned; vectors and index entries dropped.")
 
 
@@ -866,14 +868,15 @@ def cmd_orphans(args: argparse.Namespace) -> None:
     ranked = sorted(groups.items(), key=lambda g: -len(g[1]))
     for owner, members in ranked[:args.limit]:
         samples = "; ".join(members[:3]) + (", ..." if len(members) > 3 else "")
-        print(f"  {owner.hex()}  --  {len(members)} record(s), e.g. {samples}")
+        print(f"  {owner.hex()}  --  {_counted(len(members), 'record', 'records')}, e.g. {samples}")
     if len(ranked) > args.limit:
         rest = sum(len(m) for _, m in ranked[args.limit:])
-        print(f"  ... (and {len(ranked) - args.limit} more group(s), "
-              f"{rest} record(s); raise --limit to see them)")
+        groups_text = _counted(len(ranked) - args.limit, "more group", "more groups")
+        print(f"  ... (and {groups_text}, {_counted(rest, 'record', 'records')}; "
+              f"raise --limit to see them)")
     if legacy:
-        print(f"  (plus {legacy} very old record(s) that carry no theory "
-              f"information at all and cannot be grouped)")
+        print(f"  (plus {_counted(legacy, 'very old record that carries', 'very old records that carry')} "
+              f"no theory information at all and cannot be grouped)")
     print(_loud("Read-only report; nothing was deleted.")
           + "  To delete one group after reviewing it, feed its hash to the "
             "remove command:\n"
@@ -1035,7 +1038,7 @@ def cmd_fsck(args: argparse.Namespace) -> None:
         print("         Universal_Key.compute_constituents still mirrors xor_theory_prefix.")
 
     print("\n[report only]")
-    row("legacy XOR record (no constituent list)", c.legacy_xor, "(run migrate_xor_thm_keys.py)")
+    row("legacy XOR record (no constituent list)", c.legacy_xor, "(purge: migrate_xor_thm_keys.py of commit 8ab828f^)")
     n_tombstones = _count_user_tombstones()
     row("tombstones in the user DB", n_tombstones)
     # Silent below the threshold: a modest residue of orphan vectors is the
@@ -1579,7 +1582,7 @@ def main() -> None:
         help="Embed every interpreted entity that lacks a vector for MODEL, over the whole "
              "database (offline; no Isabelle). Incremental.")
     p_embed.add_argument("models", nargs="+", metavar="MODEL",
-        help="Canonical (HuggingFace) embedding model name(s), e.g. 'Qwen/Qwen3-Embedding-8B'. "
+        help="Canonical (HuggingFace) names of the embedding models, e.g. 'Qwen/Qwen3-Embedding-8B'. "
              "All are served by the one active driver+base_url.")
     p_embed.add_argument("--yes", action="store_true",
         help="Proceed without the confirmation prompt (required when stdin is not a TTY).")
