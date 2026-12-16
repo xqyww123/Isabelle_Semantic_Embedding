@@ -360,7 +360,7 @@ def mk_hover_tool(connection: Connection, unicode: bool = False) -> SdkMcpTool[A
                     "No hover information at this position."
                     " If you are interpreting a syntax or notation,"
                     " call `desugar_and_explain` instead.")
-            header = f"Symbol {symbol!r} — {total} occurrence(s)"
+            header = f"Symbol {symbol!r} — {total} occurrence{'' if total == 1 else 's'}"
             if total > len(raws):
                 header += f" (showing first {len(raws)})"
             out_lines = [header + ":"]
