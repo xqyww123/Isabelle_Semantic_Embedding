@@ -11,8 +11,8 @@ Access PIDE document state via Scala functions:
   - commands_at_positions: the same for a whole batch, one round trip for the resolution
   - declaring_command_at_position, declaring_commands_at_positions: the same, except that
     a command concluding a proof gives the goal command it concludes
-  - make_command_at_position_callback, make_declaring_command_at_position_callback: the
-    two lookups as RPC callbacks with a fixed context
+  - make_command_at_position_callback: command_at_position as an RPC callback with a fixed
+    context
 The cut of a file on disk needs a context: its keyword table comes from the theories the
 context sees, then from PIDE_Loader's (Build's registry and run-time loads).
 *)
@@ -81,10 +81,6 @@ sig
      (file, offset), cutting under the context it was built with.  Per call, not global:
      its answer depends on a context (see the rule at the global registrations below). *)
   val make_command_at_position_callback: Context.generic -> Remote_Procedure_Calling.callback'
-  (* declaring_command_at_position as pide_state.declaring_command_at_position, likewise;
-     the positions it is given must be of entities seen from its context *)
-  val make_declaring_command_at_position_callback:
-    Context.generic -> Remote_Procedure_Calling.callback'
 
   (* Cut a (possibly WIP) theory file into its command spans (source, start, end),
      1-based file-global symbol offsets, with local Outer_Syntax under the context's
@@ -833,25 +829,19 @@ val {literal = commands_at_positions, declaring = declaring_commands_at_position
 fun command_at_position context = singleton (commands_at_positions context);
 fun declaring_command_at_position context = singleton (declaring_commands_at_positions context);
 
-fun gen_command_callback name lookup context : Remote_Procedure_Calling.callback' =
+fun make_command_at_position_callback context : Remote_Procedure_Calling.callback' =
   let open MessagePackBinIO.Pack MessagePackBinIO.Unpack in
     Remote_Procedure_Calling.mk_callback {
-      name = name,
+      name = \<^unchecked_name>\<open>pide_state.command_at_position\<close>,
       on_interrupt = Remote_Procedure_Calling.Reraise,
       arg_schema = unpackPair (unpackString, unpackInt),
       ret_schema = packOption (packTuple3 (packString, packInt, packInt)),
-      function = fn (file, offset) => lookup context (Position.make0 0 offset 0 "" file ""),
+      function = fn (file, offset) =>
+        command_at_position context (Position.make0 0 offset 0 "" file ""),
       (* none, as make_links_callback: cutting a large file takes its time *)
       timeout = NONE
     }
   end;
-
-val make_command_at_position_callback =
-  gen_command_callback \<^unchecked_name>\<open>pide_state.command_at_position\<close>
-    command_at_position;
-val make_declaring_command_at_position_callback =
-  gen_command_callback \<^unchecked_name>\<open>pide_state.declaring_command_at_position\<close>
-    declaring_command_at_position;
 
 
 (* Replay `thy` from its file and its parents: the (offset, state) entries of its commands.
@@ -979,9 +969,8 @@ end;
 
 (* Register RPC callbacks so Python can call the auto functions.  The rule: a callback is
    global only if its answer reads Scala state alone and looks up no theory.  So
-   pide_state.command_at_position and pide_state.declaring_command_at_position, which cut
-   files under a context's keywords, are per call (PIDE_State.make_command_at_position_callback
-   and make_declaring_command_at_position_callback), installed by whoever has the context. *)
+   pide_state.command_at_position, which cuts files under a context's keywords, is per call
+   (PIDE_State.make_command_at_position_callback), installed by whoever has the context. *)
 local open MessagePackBinIO.Pack MessagePackBinIO.Unpack in
 
 val _ = Theory.setup (Context.theory_map (

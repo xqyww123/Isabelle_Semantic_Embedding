@@ -737,23 +737,6 @@ local
         val _ = check "D12 the text gone between the two Scala calls: kept, nothing raised"
           (declaring_between answer_text "" ["by simp"] = literal_in answer_text ["by simp"])
       in () end)
-
-  (* D11: the Python wrapper, through the per-call callback *)
-  val py =
-    cat_lines
-      ["from Isabelle_Semantic_Embedding.hover import declaring_command_at_position",
-       "from Isabelle_RPC_Host.position import IsabellePosition",
-       "c = await declaring_command_at_position(IsabellePosition(0, " ^
-         string_of_int (the (Position.offset_of by_inner)) ^ ", " ^ quote this_file ^
-         "), connection)",
-       "return 'None' if c is None else f'{c[1]}|{c[2]}|{c[0]}'"]
-  val expected =
-    (case declaring by_inner of
-      SOME (s, b, e) => string_of_int b ^ "|" ^ string_of_int e ^ "|" ^ s
-    | NONE => "?")
-  val _ = check "D11 through Python"
-    (Run_Python.run_with [PIDE_State.make_declaring_command_at_position_callback context] py
-      = SOME expected)
 in
   val _ = writeln "Command_At_Position_Test (declaring): all checks passed"
 end

@@ -256,9 +256,8 @@ signature SEMANTIC_STORE = sig
   val make_links_callback : Proof.context -> Remote_Procedure_Calling.callback'
 
   (* The retrieval closure: the eleven entity enumeration callbacks, with infra
-     filters and theorem cache baked in, plus "Semantic_Store.links",
-     "Semantic_Store.declaring_commands" and pide_state.declaring_command_at_position
-     (the definitions of what was retrieved, by name and by position).  The
+     filters and theorem cache baked in, plus "Semantic_Store.links" and
+     "Semantic_Store.declaring_commands" (the definitions of what was retrieved).  The
      predicate keeps proof methods by name, on top of the infra filter.  Build
      them once per call_command: each callback owns the catalog of that request.
      In a query context other than the build-time one, the theorem-like callbacks'
@@ -1548,8 +1547,7 @@ fun make_entity_callbacks (init_context: Context.generic) (keep_method: string -
       (judged_by (fn fs => not o #is_infra_thm fs)) (rule_cache case_static case_members) ctxt_unpack,
     make_links_callback (Context.proof_of init_context),
     (* for AoA's and PlainAgent's retrieval to render definitions (Isa-Mini retrieval.py) *)
-    make_declaring_commands_callback ctxt_unpack,
-    PIDE_State.make_declaring_command_at_position_callback init_context
+    make_declaring_commands_callback ctxt_unpack
   ] end
 
 (* Python marks an exception message as ALREADY human-readable by prefixing it with

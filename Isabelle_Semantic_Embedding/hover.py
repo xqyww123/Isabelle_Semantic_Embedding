@@ -6,9 +6,7 @@ the live PIDE node holding the file when there is one (a node PIDE parsed: a
 heap theory file an editor merely opens is not one, so its session DB answers
 it), else from the session export databases.  `pide_state.command_at_position`
 is a per-call callback: it needs a hosting ML command that installed
-`PIDE_State.make_command_at_position_callback` (interpret_file does); so is
-`pide_state.declaring_command_at_position`, which the retrieval closure
-(`Semantic_Store.make_entity_callbacks`) installs.
+`PIDE_State.make_command_at_position_callback` (interpret_file does).
 """
 
 import os
@@ -84,22 +82,6 @@ async def command_at_position(
     """
     return await _command_callback(
         "pide_state.command_at_position", pos, connection)
-
-
-async def declaring_command_at_position(
-    pos: IsabellePosition,
-    connection: Optional[Connection] = None,
-) -> Optional[tuple[str, int, int]]:
-    """Given an entity's position, return the source code of its declaring command.
-
-    As `command_at_position`, except that a command concluding a proof (`by`,
-    `qed`, `done`, ...) gives the goal command it concludes, with that
-    command's own source and offsets.  Needs a hosting command that carries the
-    retrieval closure (`Semantic_Store.make_entity_callbacks`, which installs
-    `PIDE_State.make_declaring_command_at_position_callback`); None otherwise.
-    """
-    return await _command_callback(
-        "pide_state.declaring_command_at_position", pos, connection)
 
 
 async def hover_message(

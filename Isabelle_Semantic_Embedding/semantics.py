@@ -1707,32 +1707,6 @@ def _mk_query_by_name_schema(interpreting: bool) -> dict:
     }
 
 
-import re as _re
-_TRAILING_BEGIN_RE = _re.compile(r'\nbegin\s*\Z')
-
-def _strip_trailing_begin(source: str) -> str:
-    """Remove a trailing ``begin`` line from command source."""
-    return _TRAILING_BEGIN_RE.sub('', source)
-
-
-async def _definition_at(
-    connection: Connection, pos: IsabellePosition,
-) -> tuple[str, IsabellePosition] | None:
-    """The source of the command at *pos* and the position of its start
-    (symbol offset) -- for a command concluding a proof, the goal command it
-    concludes -- or ``None`` when no command is found there or the hosting
-    command does not carry `Semantic_Store.make_entity_callbacks`.
-    Only Isa-Mini's retrieval.py still calls it."""
-    from .hover import declaring_command_at_position
-    cmd = await declaring_command_at_position(pos, connection)
-    if cmd is None:
-        return None
-    source, start_offset, _ = cmd
-    # Strip trailing "begin" keyword (part of class/locale/context command spans)
-    source = pretty_unicode(_strip_trailing_begin(source))
-    return (source, IsabellePosition(0, start_offset, pos.file))
-
-
 async def _definition_of_name(
     connection: Connection, kind: EntityKind, name: str,
     ctxt: Any = None,
