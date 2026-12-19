@@ -1230,14 +1230,15 @@ fun unprinted_links (F: finding) =
   let
     val {thy, ctxt, W, results, ...} = F;
     (*§2's entities of the dictionary: the constants of the context-side terms
-      read after the context's uncheck with cases off and abbreviations not
-      contracted (contracted, a locale's definition applied to its parameters
+      read after the context's uncheck with cases off, term bindings not folded and
+      abbreviations not contracted (contracted, a locale's definition applied to its parameters
       becomes a local abbreviation, which has no record), those declared in
       Pure and HOL.HOL left out*)
     val uncheck =
       Syntax.uncheck_terms (ctxt
         |> Config.put Proof_Context.show_abbrevs false
-        |> Config.put Case_Translation.show_cases false);
+        |> Config.put Case_Translation.show_cases false
+        |> Config.put Show_Term_Bindings.show_term_bindings false);
     val const_space = Consts.space_of (Proof_Context.consts_of ctxt);
     fun keep c =
       (case try (Name_Space.theory_name {long = true} const_space) c of

@@ -19,9 +19,9 @@ structure Explain_Term : EXPLAIN_TERM = struct
 (* plain text: embedded/serialized strings carry no markup and no line breaks *)
 val string_of_pretty = RPC_Pretty.plain_string
 
-(* the name, eta-contraction and abbreviation options at their defaults, so that
-   a context's `declare [[names_long]]` does not reach a text (LINK_LAYER_PLAN.md
-   §4.2, D54) *)
+(* the name, eta-contraction and abbreviation options at their defaults, and no term
+   binding folded, so that neither a context's `declare [[names_long]]` nor its term
+   bindings reach a text (LINK_LAYER_PLAN.md §4.2, D54) *)
 fun string_of_term ctxt =
     let val ctxt' = ctxt
               |> Config.put Printer.show_types false
@@ -34,6 +34,7 @@ fun string_of_term ctxt =
               |> Config.put Name_Space.names_unique true
               |> Config.put Syntax_Trans.eta_contract true
               |> Config.put Proof_Context.show_abbrevs true
+              |> Config.put Show_Term_Bindings.show_term_bindings false
      in Syntax.pretty_term ctxt' #> string_of_pretty
     end
 
@@ -104,7 +105,9 @@ fun pt ctxt env parens t : string list =
       in if parens then ["("] @ parts @ [")"] else parts end
 
 fun raw_lambda_printer ctxt t =
-  let val ctxt' = Config.put Case_Translation.show_cases false ctxt
+  let val ctxt' = ctxt
+        |> Config.put Case_Translation.show_cases false
+        |> Config.put Show_Term_Bindings.show_term_bindings false
       val [t'] = Syntax.uncheck_terms ctxt' [t]
   in String.concat (pt ctxt' [] false t') end
 

@@ -558,8 +558,10 @@ fun fold_atom_typs f (T as Type (_, Ts)) = f T #> fold (fold_atom_typs f) Ts
 
 fun defctxt_of ctxt =
   let val has_syntax = has_syntax ctxt
+      val uncheck =
+        singleton (Syntax.uncheck_terms (Config.put Show_Term_Bindings.show_term_bindings false ctxt))
       fun gen (queue,rets,ret_len) term0 =
-  let val term = singleton (Syntax.uncheck_terms ctxt) term0
+  let val term = uncheck term0
       fun consts_of term =
             Term.fold_aterms (
               fn Const (name, _) => if is_wellknown name then I else insert (op =) name
