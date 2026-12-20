@@ -70,3 +70,84 @@ def test_expiry_is_per_call(tmp_path, monkeypatch):
         assert p.calls == 2
     finally:
         cache.close()
+
+
+def test_vector_store_context_and_provider_cache(tmp_path, monkeypatch):
+    from Isabelle_Semantic_Embedding import semantics as sem
+
+    class Driver(_Fake):
+        API_KEY_ENV_VARS = ()
+
+        def __init__(self, base_url, model):
+            super().__init__()
+            self.base_url = base_url.rstrip("/")
+            self.canonical_model = self.model = model
+
+    class OtherDriver(Driver):
+        pass
+
+    drivers = {"fake": Driver, "other": OtherDriver}
+    for name, cls in drivers.items():
+        monkeypatch.setitem(se.Embedding_Provider.DRIVERS, name, cls)
+    monkeypatch.setenv("SEMANTIC_DB_DIR", str(tmp_path))
+    monkeypatch.setattr(sem, "reranker_provider", lambda name: name)
+    configs = {"a": ("fake", "first/"), "b": ("fake", "second"),
+               "c": ("other", "first/"), None: ("fake", "first/")}
+    reads = []
+
+    class Connection:
+        semantic_vector_store = sem.Connection.semantic_vector_store
+
+        async def config_lookup(self, name, ctxt=None):
+            reads.append((name, ctxt))
+            driver, url = configs[ctxt]
+            return {"Semantic_Embedding.embedding_driver": driver,
+                    "Semantic_Embedding.embedding_base_url": url,
+                    "Semantic_Embedding.embedding_model": "fake-model",
+                    "Semantic_Embedding.reranker_model": f"rank-{ctxt}"}[name]
+
+    async def run():
+        conn = Connection()
+        stores = {}
+        for slot in ("a", "b", "c", "a", None):
+            reads.clear()
+            store = (await conn.semantic_vector_store() if slot is None
+                     else await conn.semantic_vector_store(ctxt=slot))
+            driver, url = configs[slot]
+            assert type(store.emb_provider) is drivers[driver]
+            assert store.emb_provider.base_url == url.rstrip("/")
+            assert store.model_name == "fake-model"
+            assert stores.setdefault((driver, url), store) is store
+            assert await store._get_reranker(slot) == f"rank-{slot}"
+            assert sorted(reads) == [(f"Semantic_Embedding.{name}", slot) for name in
+                                     ("embedding_base_url", "embedding_driver",
+                                      "embedding_model", "reranker_model")]
+
+    asyncio.run(run())
+
+
+def test_query_retries_a_short_name_at_the_same_context(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from Isabelle_Semantic_Embedding import semantics as sem
+
+    asked = []
+
+    async def query(connection, kind, name, with_pretty=True, ctxt=None):
+        asked.append(("query", name, ctxt))
+        if "." in name:
+            raise sem.UndefinedEntity(kind, name, "")
+        return "text", b"key"
+
+    async def append(text, connection, kind, name, log, ctxt=None):
+        asked.append(("definition", name, ctxt))
+        return text
+
+    monkeypatch.setattr(sem, "resolve_context_at", lambda at, path, log: (at, None))
+    monkeypatch.setattr(sem, "query_by_name_raw", query)
+    monkeypatch.setattr(sem, "_append_definition", append)
+    tool = sem.mk_query_by_name_tool(SimpleNamespace(server=MagicMock()))
+    asyncio.run(tool.handler({"type": "constant", "name": "Foo.bar",
+                              "context_at": "here", "show_defs": True}))
+    assert asked == [("query", "Foo.bar", "here"), ("query", "bar", "here"),
+                     ("definition", "bar", "here")]

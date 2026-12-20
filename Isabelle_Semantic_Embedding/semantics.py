@@ -1890,11 +1890,13 @@ def mk_query_by_name_tool(
             if "." in name:
                 short = name.rsplit(".", 1)[1]
                 try:
-                    sem, uk = await query_by_name_raw(connection, tag, short, with_pretty=with_pretty)
+                    sem, uk = await query_by_name_raw(
+                        connection, tag, short, with_pretty=with_pretty, ctxt=ctxt)
                     if uk in hidden_keys:
                         return refused(typed)
                     if args.get("show_defs", False):
-                        sem = await _append_definition(sem, connection, tag, short, log)
+                        sem = await _append_definition(
+                            sem, connection, tag, short, log, ctxt=ctxt)
                     return _mk_ret(_noted(f"The {name} is undefined, but we find:\n{sem}"))
                 except IsabelleInterrupt:
                     raise
@@ -2125,19 +2127,10 @@ class Semantic_Vector_Store(Vector_Store):
         # one caller's policy to everyone (review R7).  Governs 段(1) only;
         # embedding in 段(2) is unaffected.
         self.enable_interpret_in_auto_embed: bool = True
-        if connection is not None:
-            with _svs_lock:
-                stores = getattr(connection, '_semantic_vector_stores', None)
-                if stores is None:
-                    stores = {}
-                    connection._semantic_vector_stores = stores # type: ignore
-                if model_name in stores:
-                    raise ValueError(f"Semantic_Vector_Store for {model_name!r} already registered on this connection")
-                stores[model_name] = self
 
-    async def _get_reranker(self) -> 'Reranker_Provider | None':
+    async def _get_reranker(self, ctxt: Any = None) -> 'Reranker_Provider | None':
         """Lazily resolve the reranker from current config/env at call time."""
-        reranker_name = await _resolve_reranker_model(self.connection)
+        reranker_name = await _resolve_reranker_model(self.connection, ctxt)
         if reranker_name is None:
             return None
         return reranker_provider(reranker_name)
@@ -2502,7 +2495,7 @@ class Semantic_Vector_Store(Vector_Store):
 
         # Save original query string for potential reranking (topk embeds it)
         query_str = query if isinstance(query, str) else None
-        reranker = (await self._get_reranker()) if query_str else None
+        reranker = (await self._get_reranker(ctxt)) if query_str else None
         fetch_k = k * _RERANK_FETCH_MULTIPLIER if reranker else k
         # Stage-1: entity track (embedded with the {kinds} task) merged with the
         # experience track (embedded with the experience task). EXPERIENCE never
@@ -2860,9 +2853,6 @@ async def complete_vector_store(
         _embed_tracing_gated.reset(token)
 
 
-_svs_lock = threading.Lock()
-
-
 _DEFAULT_EMBEDDING_DRIVER = "OpenAI_Embedding_Provider"
 _DEFAULT_EMBEDDING_BASE_URL = "https://api.fireworks.ai/inference/v1"
 _DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
@@ -2914,7 +2904,8 @@ def _missing_api_key_message() -> str:
 
 
 async def _resolve_embedding_config(
-        connection: Connection | None, *, warn: bool = True) -> tuple[str, str, str, str | None]:
+        connection: Connection | None, *, ctxt: Any = None,
+        warn: bool = True) -> tuple[str, str, str, str | None]:
     """Resolve (driver, base_url, model, api_key), each by: ML config -> env -> default.
 
     Also the one place that can tell a user who has configured NOTHING from one who
@@ -2931,9 +2922,9 @@ async def _resolve_embedding_config(
     """
     driver, base_url, model = _resolve_embedding_config_env()
     if connection is not None:
-        driver = (await connection.config_lookup("Semantic_Embedding.embedding_driver")) or driver
-        base_url = (await connection.config_lookup("Semantic_Embedding.embedding_base_url")) or base_url
-        model = (await connection.config_lookup("Semantic_Embedding.embedding_model")) or model
+        driver = (await connection.config_lookup("Semantic_Embedding.embedding_driver", ctxt)) or driver
+        base_url = (await connection.config_lookup("Semantic_Embedding.embedding_base_url", ctxt)) or base_url
+        model = (await connection.config_lookup("Semantic_Embedding.embedding_model", ctxt)) or model
     cls = resolve_embedding_driver_class(driver)
     key_vars = cls.API_KEY_ENV_VARS if cls is not None else ("EMBEDDING_API_KEY",)
     api_key: str | None = None
@@ -2962,37 +2953,41 @@ async def _resolve_embedding_config(
     return driver, base_url, model, api_key
 
 
-async def _resolve_reranker_model(connection: Connection | None) -> str | None:
+async def _resolve_reranker_model(connection: Connection | None, ctxt: Any = None) -> str | None:
     """Resolve reranker model name from config, env, or None (disabled)."""
     if connection is not None:
-        name = await connection.config_lookup("Semantic_Embedding.reranker_model")
+        name = await connection.config_lookup("Semantic_Embedding.reranker_model", ctxt)
         if name:
             return name
     return os.getenv("RERANKER_MODEL") or None
 
 
 async def _conn_semantic_vector_store(self: Connection, embedding_model: str | None = None,
-                                      *, warn: bool = True) -> Semantic_Vector_Store:
-    """Get or create a Semantic_Vector_Store for the active (or given) embedding model.
+                                      *, ctxt: Any = None, warn: bool = True) -> Semantic_Vector_Store:
+    """Get or create a store using the embedding configuration at ``ctxt``.
 
     With no ``embedding_model``, uses the fully resolved (driver, base_url, model)
     triple. When ``embedding_model`` is given, it overrides only the model while
     reusing the active driver + base_url.  ``warn`` is _resolve_embedding_config's.
 
-    LIMITATION: a single run has exactly one active driver + base_url, so embedding
-    several models in one run (e.g. isabelle_semantics --embed-models) only works for
-    models served by that same endpoint (fireworks-hosted qwen3/harrier/nv-embed
-    are fine; mixing e.g. fireworks + mistral in one run is not supported).
+    Different locations on one connection may select different providers for
+    the same model. A model override alone never changes the endpoint.
     """
-    driver, base_url, model, api_key = await _resolve_embedding_config(self, warn=warn)
+    driver, base_url, model, api_key = await _resolve_embedding_config(self, ctxt=ctxt, warn=warn)
     if embedding_model is not None:
         model = embedding_model
-    with _svs_lock:
-        stores = getattr(self, '_semantic_vector_stores', None)
-        if stores is not None and model in stores:
-            return stores[model]
-    provider = make_embedding_provider(driver, base_url, model, api_key)
-    return Semantic_Vector_Store(emb_provider=provider, connection=self)
+    # The disk store is per model. Cache clients by the configuration before
+    # a driver normalizes its endpoint or translates the model to a wire id.
+    key = (driver, base_url, model)
+    stores = getattr(self, '_semantic_vector_stores', None)
+    if stores is None:
+        stores = {}
+        self._semantic_vector_stores = stores  # type: ignore[attr-defined]
+    if key not in stores:
+        stores[key] = Semantic_Vector_Store(
+            emb_provider=make_embedding_provider(driver, base_url, model, api_key),
+            connection=self)
+    return stores[key]
 
 Connection.semantic_vector_store = _conn_semantic_vector_store  # type: ignore
 

@@ -279,7 +279,7 @@ async def write_experience(connection: 'Connection', ctxt: Any,
         EntityKind.EXPERIENCE, name, None, when_to_use, None, constituents, experience,
         list(patterns or ()) if category == "proof" else None,
         experience_category=None if category == "proof" else category)
-    store = await connection.semantic_vector_store()  # type: ignore[attr-defined]
+    store = await connection.semantic_vector_store(ctxt=ctxt)
 
     candidates = ([created[name]] if name in created else []) + sorted(
         pending.shown.get(name, ()) if pending is not None else ())

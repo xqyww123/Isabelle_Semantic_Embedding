@@ -550,12 +550,14 @@ def test_reranker_scores_the_composed_document_text(world, monkeypatch):
             order = sorted(range(len(docs)), key=lambda i: "local.antisym" not in docs[i])
             return SimpleNamespace(indices=order[:k], scores=[1.0 - 0.1 * j for j in range(k)])
 
-    async def get_reranker():
+    async def get_reranker(ctxt):
+        assert ctxt == "slot"
         return Rerank()
 
     monkeypatch.setattr(store, "_get_reranker", get_reranker)
     conn.new_request()
-    results, _, _ = lookup(store, k=3)
+    results, _, _ = run(store.lookup(QUERY, 3, [EntityKind.THEOREM], ctxt="slot",
+                                     interpret_in_auto_embed=False))
     assert results[0][1].name == "local.antisym"
     assert document_text_of(results[0][1]) in seen
     # the reranker reads the entities block with the rest of the composed document text

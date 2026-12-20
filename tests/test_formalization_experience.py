@@ -48,6 +48,7 @@ class FakeConnection:
 
     def __init__(self):
         self.calls: list[str] = []
+        self.store_contexts: list = []
         self.read_in: list = []          # the (ctxt, patterns) of Experience.constituents
         self.constituents = [("Tst.A", A_HASH)]
         self.loaded = [A_HASH]
@@ -70,7 +71,8 @@ class FakeConnection:
             return []
         return [], []
 
-    async def semantic_vector_store(self):
+    async def semantic_vector_store(self, *, ctxt=None):
+        self.store_contexts.append(ctxt)
         return self.store
 
     def new_request(self):
@@ -114,12 +116,12 @@ def world(cache, tmp_path):  # noqa: F811
 
 
 def write(conn, category, name, when, experience="Do this.", patterns=None,
-          created=None, pending=None):
+          created=None, pending=None, ctxt="ctxt"):
     """write_experience, its state given or fresh; returns (outcome, pending, created)."""
     created = {} if created is None else created
     if category == "proof" and patterns is None:
         patterns = ["f ?x"]
-    outcome, pending = run(ES.write_experience(conn, "ctxt", category, name, when,
+    outcome, pending = run(ES.write_experience(conn, ctxt, category, name, when,
                                                experience, patterns, created, pending))
     return outcome, pending, created
 
@@ -254,15 +256,18 @@ def test_a_proof_experience_takes_its_theories_from_isabelle(world):
     outcome, _, _ = write(world, "proof", "deriv", "Proving a derivative.",
                           patterns=["DERIV ?f ?x :> ?D"])
     assert isinstance(outcome, ES.Saved)
+    assert world.store_contexts == ["ctxt"]
     assert world.read_in == [("ctxt", ["DERIV ?f ?x :> ?D"])]
     assert outcome.key[:16] == xor_theory_prefix([A_HASH])
     assert S.Semantic_DB[outcome.key].theory_constituents == [("Tst.A", A_HASH)]
     assert outcome.key in Experience_Index.user_bucket(A_HASH)
 
 
-def test_a_formalization_experience_asks_nothing_of_isabelle(world):
+def test_a_formalization_experience_needs_no_constituents(world):
     world.calls.clear()
-    outcome, _, created = write(world, "formalization", "card", "Stating a property of `card A`.")
+    outcome, _, created = write(world, "formalization", "card", "Stating a property of `card A`.",
+                                ctxt="theory_slot")
+    assert world.store_contexts == ["theory_slot"]
     assert isinstance(outcome, ES.Saved) and created == {"card": outcome.key}
     assert world.calls == []
     rec = S.Semantic_DB[outcome.key]
