@@ -45,7 +45,19 @@ fun local_listing ctxt suffixes =
 end
 \<close>
 
-ML \<open>SV_Test.check "the hook is set" (is_some (! Search_Visibility_Hooks.semantic))\<close>
+ML \<open>
+local
+  val name = (Markup.factN, "hidden")
+  val subject = Theory.begin_theory ("Subject", Position.none) [\<^theory>\<open>Main\<close>]
+    |> Search_Visibility.make_invisible [Search_Visibility.Semantic] name
+in
+  val _ = SV_Test.check "subject without the library"
+    (Search_Visibility_Hooks.any_invisible (Context.Theory subject) andalso
+      Search_Visibility_Hooks.is_invisible (Context.Proof (Proof_Context.init_global subject)) name)
+  val _ = SV_Test.check "not hidden in the library"
+    (not (Search_Visibility_Hooks.is_invisible (Context.Theory \<^theory>) name))
+end
+\<close>
 
 definition sv_c :: "nat \<Rightarrow> nat" where "sv_c n = n"
 definition sv_d :: "nat \<Rightarrow> nat" where "sv_d n = n"
