@@ -7,6 +7,7 @@ import asyncio
 import os
 
 import diskcache
+import httpx
 import numpy as np
 import pytest
 
@@ -124,6 +125,23 @@ def test_vector_store_context_and_provider_cache(tmp_path, monkeypatch):
                                       "embedding_model", "reranker_model")]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("field", ["data", "results"])     # Fireworks; Cohere, vLLM, ...
+def test_reranker_reads_the_scored_documents(monkeypatch, field):
+    scored = [{"index": 0, "relevance_score": 0.2}, {"index": 1, "relevance_score": 0.1},
+              {"index": 2, "relevance_score": 0.9}]
+
+    def answer(request):
+        assert str(request.url).endswith("/v1/rerank")
+        return httpx.Response(200, json={"object": "list", "model": "m", field: scored})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(se.httpx, "AsyncClient",
+                        lambda: client(transport=httpx.MockTransport(answer)))
+    provider = se.Qwen3_Reranker_8B()
+    monkeypatch.setattr(provider, "base_url", "https://rerank.invalid/v1")
+    assert asyncio.run(provider.rerank("q", ["a", "b", "c"], 2)) == ([2, 0], [0.9, 0.2])
 
 
 def test_query_retries_a_short_name_at_the_same_context(monkeypatch):

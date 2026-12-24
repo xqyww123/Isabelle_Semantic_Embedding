@@ -2534,6 +2534,31 @@ class Semantic_Vector_Store(Vector_Store):
             top = [(uk, s + (1.0 - s) * _BETA * exp_hit.get(uk, 1.0)) for uk, s in top]
         top.sort(key=lambda x: x[1], reverse=True)
         top = top[:fetch_k]
+        # No-embedding entities, at the provider's default score by locality. Bounded
+        # resolve: each tier is tied at one default value, so the first k of each in
+        # candidate order suffice for top-k.
+        top_scores = dict(top)
+        unembedded: list[tuple[float, SemanticRecord]] = []
+        local_quota = nonlocal_quota = k
+        for uk in candidates:
+            if local_quota <= 0 and nonlocal_quota <= 0:
+                break
+            if uk in top_scores:
+                continue
+            is_loc = is_local_map.get(uk, False)
+            if is_loc and local_quota <= 0:
+                continue
+            if not is_loc and nonlocal_quota <= 0:
+                continue
+            rec = _resolve(uk)
+            if rec is None:
+                continue
+            unembedded.append((_default_score(uk), rec))
+            if is_loc:
+                local_quota -= 1
+            else:
+                nonlocal_quota -= 1
+        unembedded.sort(key=lambda x: x[0], reverse=True)
         # Rerank if configured and query was a string
         if reranker is not None and query_str is not None and len(top) > 1:
             doc_entries: list[tuple[universal_key, SemanticRecord, str]] = []
@@ -2554,15 +2579,14 @@ class Semantic_Vector_Store(Vector_Store):
                     reranked: list[tuple[float, SemanticRecord]] = [
                         (rr.scores[i], doc_entries[idx][1])
                         for i, idx in enumerate(rr.indices)]
-                    # Append candidates that had no reranking text (no interpretation)
-                    reranked_set = {e[1].name for e in reranked}
+                    # Fill the free places with candidates that had no reranking text
+                    reranked_keys = {doc_entries[idx][0] for idx in rr.indices}
                     for uk, score in top:
                         if len(reranked) >= k:
                             break
-                        rec = _resolve(uk)
-                        if rec is not None and rec.name not in reranked_set:
+                        if uk not in reranked_keys and (rec := _resolve(uk)) is not None:
                             reranked.append((score, rec))
-                    return reranked[:k], warnings, total
+                    return (reranked + unembedded)[:k], warnings, total
                 except Exception as e:
                     # Report to Isabelle, not just to the host log file. The fallback
                     # is silent by design -- results still come back, ranked by the
@@ -2582,34 +2606,13 @@ class Semantic_Vector_Store(Vector_Store):
         # no-embedding entities (provider default score by locality), then sort by
         # final score and take top-k ("全量按最终分重排"). Embedded entities keep their
         # real score — the default only replaces the old 0.0 fallback, never floors a
-        # real score. Bounded resolve: at most k embedded + k local + k non-local
-        # no-embedding records are materialized (each no-embedding tier is tied at one
-        # default value, so the first k of each in candidate order suffice for top-k).
-        top_scores = dict(top)
+        # real score.
         scored: list[tuple[float, SemanticRecord]] = []
         for uk, score in top:                       # embedded: real KNN scores (≤ k)
             rec = _resolve(uk)
             if rec is not None:
                 scored.append((score, rec))
-        local_quota = nonlocal_quota = k
-        for uk in candidates:                       # no-embedding: default by locality
-            if local_quota <= 0 and nonlocal_quota <= 0:
-                break
-            if uk in top_scores:
-                continue
-            is_loc = is_local_map.get(uk, False)
-            if is_loc and local_quota <= 0:
-                continue
-            if not is_loc and nonlocal_quota <= 0:
-                continue
-            rec = _resolve(uk)
-            if rec is None:
-                continue
-            scored.append((_default_score(uk), rec))
-            if is_loc:
-                local_quota -= 1
-            else:
-                nonlocal_quota -= 1
+        scored += unembedded
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored[:k], warnings, total
 

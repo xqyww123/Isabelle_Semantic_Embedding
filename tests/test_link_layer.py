@@ -562,6 +562,11 @@ def test_reranker_scores_the_composed_document_text(world, monkeypatch):
     assert document_text_of(results[0][1]) in seen
     # the reranker reads the entities block with the rest of the composed document text
     assert any(d.startswith("lemma local.Max.insert:") and d.endswith(INSERT_BLOCK) for d in seen)
+    # with places left, the entities without a vector follow the reranked ones
+    results, _, total = run(store.lookup(QUERY, 20, [EntityKind.THEOREM], ctxt="slot",
+                                         interpret_in_auto_embed=False))
+    assert len(results) == total == 7
+    assert {rec.name for _, rec in results[-2:]} == {"local.bare", "local.prems"}
 
 
 def test_owner_function_is_a_direct_read_without_a_link(world):

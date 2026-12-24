@@ -930,10 +930,12 @@ def reranker_provider(name: Reranker_Provider.name) -> Reranker_Provider:
 
 
 class OpenAI_Reranker_Provider(Reranker_Provider):
-    """Reranker using an OpenAI-compatible rerank endpoint.
+    """Reranker using a Cohere-style rerank endpoint.
 
     Same base_url convention as OpenAI_Embedding_Provider: base_url includes the
     API version segment; the provider posts to ``{base_url}/rerank``.
+    Fireworks lists the scored documents under ``data``; Cohere, Jina, vLLM,
+    llama.cpp and Infinity list the same entries under ``results``.
     """
     base_url: str
     api_key: str | None = None
@@ -952,7 +954,8 @@ class OpenAI_Reranker_Provider(Reranker_Provider):
             }, headers=headers, timeout=600)
             resp.raise_for_status()
             data = resp.json()
-        results = sorted(data["results"], key=lambda r: r["relevance_score"], reverse=True)
+        results = data["data"] if "data" in data else data["results"]
+        results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)
         return RerankResult(
             [r["index"] for r in results[:top_n]],
             [r["relevance_score"] for r in results[:top_n]],
