@@ -23,7 +23,7 @@ from claude_agent_sdk import SdkMcpTool, tool
 from .semantic_embedding import (Vector_Store, Embedding_Provider, make_embedding_provider,
                                  resolve_embedding_driver_class,
                                  sanitize_model, unsanitize_model,
-                                 Reranker_Provider, reranker_provider, key,
+                                 Reranker_Provider, same_service, key,
                                  settings_file_path, _http_error_detail,
                                  _embed_tracing_gated,
                                  invalidate_vectors, user_vector_store_envs,
@@ -32,7 +32,7 @@ from ._vecarith import library_path as _vector_library_path, encode_q15, top_k_q
 
 from .base import ToolCall_ret, mk_ret as _mk_ret, logger_of as _logger_of
 from .hover import resolve_context_at
-from .embedding_config import _DEFAULT_KINDS_PHRASE
+from .embedding_config import _DEFAULT_KINDS_PHRASE, task_description
 from .document_text import document_text_of, entity_document_text
 
 
@@ -49,6 +49,7 @@ _KIND_PHRASE = {
     EntityKind.LOCALE:             "locales",
     EntityKind.THEOREM_COLLECTION: "theorem collections",
     EntityKind.METHOD:             "proof methods",
+    EntityKind.EXPERIENCE:         "experiences",
 }
 
 
@@ -2060,7 +2061,9 @@ async def update_interpretations(connection: Connection,
         f"update them.")
 
 
-_RERANK_FETCH_MULTIPLIER = 4
+def _rerank_candidates(k: int) -> int:
+    """How many candidates the reranker is given when k results are asked for."""
+    return max(k, min(2 * k, 100))
 
 
 # Held while a search embeds the vectors it misses (Semantic_Vector_Store._auto_embed).
@@ -2152,11 +2155,16 @@ class Semantic_Vector_Store(Vector_Store):
         self.enable_interpret_in_auto_embed: bool = True
 
     async def _get_reranker(self, ctxt: Any = None) -> 'Reranker_Provider | None':
-        """Lazily resolve the reranker from current config/env at call time."""
-        reranker_name = await _resolve_reranker_model(self.connection, ctxt)
-        if reranker_name is None:
+        """The reranker configured at ``ctxt``, or None. Without a key of its own it
+        uses the embedding key, but only at the service that key is for."""
+        config = await _resolve_reranker_config(self.connection, ctxt)
+        if config is None:
             return None
-        return reranker_provider(reranker_name)
+        base_url, model = config
+        api_key = os.getenv("RERANKER_API_KEY", "").strip() or None
+        if not api_key and same_service(base_url, self.emb_provider.base_url):
+            api_key = self.emb_provider.api_key
+        return Reranker_Provider(base_url, model, api_key)
 
     def _thy_embed_status_raw(self, theory_key: universal_key) -> 'bytes | None':
         """The embed-status record for a theory, from this model's user store:
@@ -2530,7 +2538,7 @@ class Semantic_Vector_Store(Vector_Store):
         # Save original query string for potential reranking (topk embeds it)
         query_str = query if isinstance(query, str) else None
         reranker = (await self._get_reranker(ctxt)) if query_str else None
-        fetch_k = k * _RERANK_FETCH_MULTIPLIER if reranker else k
+        fetch_k = _rerank_candidates(k) if reranker else k
         # Stage-1: entity track (embedded with the {kinds} task) merged with the
         # experience track (embedded with the experience task). EXPERIENCE never
         # reaches entities_of (no per-kind callback), so `candidates` is entity-only.
@@ -2608,8 +2616,11 @@ class Semantic_Vector_Store(Vector_Store):
                              doc_text))
             if doc_entries:
                 try:
+                    # One request ranks both tracks, so the task names the
+                    # experiences beside the kinds when there are any.
                     rr = await reranker.rerank(
-                        query_str, [e[2] for e in doc_entries], min(k, len(doc_entries)))
+                        query_str, [e[2] for e in doc_entries], min(k, len(doc_entries)),
+                        task_description(render_kinds(kinds if exp_hit else entity_kinds)))
                     reranked: list[tuple[float, SemanticRecord]] = [
                         (rr.scores[i], doc_entries[idx][1])
                         for i, idx in enumerate(rr.indices)]
@@ -2625,10 +2636,7 @@ class Semantic_Vector_Store(Vector_Store):
                     # Report to Isabelle, not just to the host log file. The fallback
                     # is silent by design -- results still come back, ranked by the
                     # embedding scores alone -- so without this the user sees only
-                    # quietly worse retrieval and no reason for it. The commonest
-                    # cause is precisely that: the reranker has its OWN key variable
-                    # (QWEN3_RERANKER_API_KEY), so setting EMBEDDING_API_KEY alone
-                    # leaves it 401 forever while everything else works.
+                    # quietly worse retrieval and no reason for it.
                     detail = _http_error_detail(e)
                     msg = ("[Semantic_Embedding] Reranker failed, falling back to "
                            "embedding scores: " + (detail or f"{type(e).__name__}: {e}")
@@ -2966,7 +2974,8 @@ async def _resolve_embedding_config(
     key_vars = cls.API_KEY_ENV_VARS if cls is not None else ("EMBEDDING_API_KEY",)
     api_key: str | None = None
     for var in key_vars:
-        api_key = os.getenv(var)
+        # stripped: a stray blank or \r makes httpx refuse the header, printing the key
+        api_key = os.getenv(var, "").strip() or None
         if api_key:
             break
     # Default configuration means the Fireworks endpoint, which cannot work without
@@ -2990,13 +2999,22 @@ async def _resolve_embedding_config(
     return driver, base_url, model, api_key
 
 
-async def _resolve_reranker_model(connection: Connection | None, ctxt: Any = None) -> str | None:
-    """Resolve reranker model name from config, env, or None (disabled)."""
-    if connection is not None:
-        name = await connection.config_lookup("Semantic_Embedding.reranker_model", ctxt)
-        if name:
-            return name
-    return os.getenv("RERANKER_MODEL") or None
+_DEFAULT_RERANKER_BASE_URL = "https://api.fireworks.ai/inference/v1"
+
+
+async def _resolve_reranker_config(connection: Connection | None,
+                                   ctxt: Any = None) -> tuple[str, str] | None:
+    """Resolve the reranker's (base_url, model), each by: ML config -> env -> default.
+    None when no model is named: searches are then not reranked."""
+    async def setting(name: str) -> str | None:
+        value = (await connection.config_lookup(f"Semantic_Embedding.{name}", ctxt)
+                 if connection is not None else None)
+        return value or os.getenv(name.upper())
+
+    model = await setting("reranker_model")
+    if not model:
+        return None
+    return await setting("reranker_base_url") or _DEFAULT_RERANKER_BASE_URL, model
 
 
 async def _conn_semantic_vector_store(self: Connection, embedding_model: str | None = None,

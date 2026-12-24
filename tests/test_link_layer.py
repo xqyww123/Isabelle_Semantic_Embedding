@@ -540,12 +540,15 @@ def test_rule_kind_key_goes_through_the_theorem_sibling(world):
 
 def test_reranker_scores_the_composed_document_text(world, monkeypatch):
     from types import SimpleNamespace
+    from Isabelle_Semantic_Embedding.embedding_config import task_description
     from Isabelle_Semantic_Embedding.document_text import document_text_of
     store, conn, provider, cache = world
     seen: list[str] = []
+    asked: list[tuple] = []
 
     class Rerank:
-        async def rerank(self, query, docs, k):
+        async def rerank(self, query, docs, k, task):
+            asked.append((len(docs), k, task))
             seen.extend(docs)
             order = sorted(range(len(docs)), key=lambda i: "local.antisym" not in docs[i])
             return SimpleNamespace(indices=order[:k], scores=[1.0 - 0.1 * j for j in range(k)])
@@ -562,6 +565,11 @@ def test_reranker_scores_the_composed_document_text(world, monkeypatch):
     assert document_text_of(results[0][1]) in seen
     # the reranker reads the entities block with the rest of the composed document text
     assert any(d.startswith("lemma local.Max.insert:") and d.endswith(INSERT_BLOCK) for d in seen)
+    # twice the results asked for are reranked, under the embedding query's task sentence
+    results, _, _ = run(store.lookup(QUERY, 2, [EntityKind.THEOREM], ctxt="slot",
+                                     interpret_in_auto_embed=False))
+    assert len(results) == 2 and asked[-1] == (4, 2, task_description("theorems"))
+    assert task_description("theorems").endswith("Isabelle/HOL theorems")
     # with places left, the entities without a vector follow the reranked ones
     results, _, total = run(store.lookup(QUERY, 20, [EntityKind.THEOREM], ctxt="slot",
                                          interpret_in_auto_embed=False))

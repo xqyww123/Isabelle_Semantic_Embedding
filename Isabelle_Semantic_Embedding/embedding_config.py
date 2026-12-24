@@ -83,15 +83,20 @@ def max_request_size(model: str, default: int = 2048) -> int:
     return int((cfg.get("max_request_size") or {}).get(model, default))
 
 
-def _provider_entry(domain: str) -> dict:
-    cfg = load_embedding_config()
+def _provider_entry(domain: str, cfg: dict | None = None) -> dict:
+    cfg = load_embedding_config() if cfg is None else cfg
     return (cfg.get("providers") or {}).get(domain) or {}
 
 
 def api_model_name(domain: str, model: str) -> str:
-    """The model id this domain expects in the API body; canonical name if unmapped."""
-    norm = _provider_entry(domain).get("normalization") or {}
-    return norm.get(model, model)
+    """The model id this domain expects in the API body; canonical name if unmapped.
+    The user's copy of the config comes first, then the bundled template, which may
+    know models added after the copy was made."""
+    for entry in (_provider_entry(domain), _provider_entry(domain, _CONFIG.template())):
+        norm = entry.get("normalization") or {}
+        if model in norm:
+            return norm[model]
+    return model
 
 
 def batch_config(domain: str) -> dict | None:
@@ -127,11 +132,12 @@ def document_template(model: str) -> str:
     return entry.get("document", _DEFAULT_TEXT_TEMPLATE)
 
 
-def task_description() -> str:
-    """Static task sentence injected into a query template's {task} slot
-    (model- and query-independent). Defaults to a plain retrieval sentence."""
+def task_description(kinds_phrase: str | None = None) -> str:
+    """The task sentence of a search, for a query template's {task} slot and for the
+    reranker, with its {kinds} slot filled (None -> the default phrase)."""
     cfg = load_embedding_config()
-    return cfg.get("task_description") or _DEFAULT_TASK_DESCRIPTION
+    return (cfg.get("task_description") or _DEFAULT_TASK_DESCRIPTION).replace(
+        "{kinds}", kinds_phrase if kinds_phrase is not None else _DEFAULT_KINDS_PHRASE)
 
 
 # Task sentence for the experience-memory query pass (§8.2 of AoA's

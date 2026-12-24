@@ -111,6 +111,12 @@ def _endpoint_domain(base_url: str) -> str:
     return host if p.port in (None, default) else f"{host}:{p.port}"
 
 
+def same_service(base_url: str, other: str) -> bool:
+    """Whether two base_urls reach one service: the same scheme, host and port."""
+    return (urlsplit(base_url).scheme == urlsplit(other).scheme
+            and _endpoint_domain(base_url) == _endpoint_domain(other))
+
+
 def _redacted_url(resp) -> str:
     """The endpoint a response came from, with the query string stripped, or "".
 
@@ -183,6 +189,11 @@ class HTTP_Provider(ABC):
     model: str
     base_url: str = ""
     api_key: str | None = None
+    # How the settings of this provider begin: Semantic_Embedding.<SETTINGS>_model
+    # and _base_url, and the same in capitals in the environment.
+    SETTINGS: ClassVar[str] = "embedding"
+    # Whether the caller repeats a failed request (the advice on a 429 says so).
+    RETRIED: ClassVar[bool] = True
     # Environment variables this provider accepts a key from, in the order it
     # consults them. Per-provider because it is NOT uniform -- Gemini takes a
     # second one, the reranker uses an entirely different one -- and naming the
@@ -231,14 +242,12 @@ class HTTP_Provider(ABC):
             return ("\n  The endpoint rejected the configured API key. Check that it "
                     "is current, was copied in full, and belongs to this endpoint.")
         if status in (400, 404, 422):
-            # The endpoint actually contacted, not self.base_url: Gemini_Embedding
-            # requests against _endpoint_base, which falls back to the Google host
-            # whenever base_url lacks "generativelanguage" -- and the default
-            # base_url is the Fireworks one, so it ALWAYS falls back. Interpolating
-            # the configured field would name a host that was never contacted.
             endpoint = _redacted_url(resp) or self.base_url
+            env = self.SETTINGS.upper()
             hint = (f"\n  Check that model {self.model!r} is served by {endpoint} "
-                    "(Isabelle config Semantic_Embedding.embedding_model / embedding_base_url).")
+                    f"(Isabelle options Semantic_Embedding.{self.SETTINGS}_model / "
+                    f"{self.SETTINGS}_base_url, or {env}_MODEL / {env}_BASE_URL in the "
+                    "environment).")
             # A 404 against a URL with no version segment anywhere in its path is
             # the signature of a base_url still written in the pre-2026-07 style
             # (version-less). Only a suggestion -- a root-hosted server that
@@ -256,16 +265,11 @@ class HTTP_Provider(ABC):
             # hung and kills the process, when waiting would have got them through.
             # Hence no exact figure -- the backoff is 2**attempt (1s, 2s, ... 512s),
             # so any single number would be wrong most of the time.
-            #
-            # TODO(reranker): this sentence is currently FALSE on the reranker path.
-            # OpenAI_Reranker_Provider.rerank has no retry loop at all -- it raises on
-            # the first failure and Semantic_Vector_Store.lookup degrades to embedding
-            # scores. Give the reranker the same retry treatment as _embed_cached, or
-            # make this sentence conditional on the caller actually retrying.
-            return ("\n  You have hit either a rate limit or an exhausted quota. The "
-                    "system will wait several seconds and retry, so there is no need "
-                    "to interrupt it. This provider reports both the same way, so if "
-                    "it never clears, check your account balance.")
+            retry = ("The system will wait several seconds and retry, so there is no "
+                     "need to interrupt it. " if self.RETRIED else "")
+            return ("\n  You have hit either a rate limit or an exhausted quota. " + retry
+                    + "This provider reports both the same way, so if it never clears, "
+                    "check your account balance.")
         # No 5xx branch on purpose. Every hint here earns its place by telling the
         # user something they could not work out from the warning itself -- which
         # file the key goes in, which config names the model, that 429 is ambiguous.
@@ -460,8 +464,7 @@ class Embedding_Provider(HTTP_Provider):
             if task_override is not None:
                 task = task_override
             else:
-                phrase = kinds_phrase if kinds_phrase is not None else cfg._DEFAULT_KINDS_PHRASE
-                task = cfg.task_description().replace("{kinds}", phrase)
+                task = cfg.task_description(kinds_phrase)
             # Enforce the config constraint AFTER {kinds} substitution: a
             # hand-edited task_description with a literal {text}/{task} would
             # otherwise be spliced by the .replace below (corrupting the query).
@@ -844,8 +847,8 @@ class Gemini_Embedding(Embedding_Provider):
         super().__init__(base_url, model, api_key)
         if self.api_key is None:
             self.api_key = os.getenv("GEMINI_API_KEY")
-        self._endpoint_base = (base_url if base_url and "generativelanguage" in base_url
-                               else _GEMINI_DEFAULT_ENDPOINT)
+        if "generativelanguage" not in base_url:
+            self.base_url = _GEMINI_DEFAULT_ENDPOINT
 
     def _is_auth_error(self, resp) -> bool:
         """Google does not use 401 for a rejected key. Measured against the live API:
@@ -868,7 +871,7 @@ class Gemini_Embedding(Embedding_Provider):
             return False
 
     async def _embed(self, text: list[str]) -> EmbedResult:
-        url = f"{self._endpoint_base.rstrip('/')}/models/{self.model}:batchEmbedContents"
+        url = f"{self.base_url.rstrip('/')}/models/{self.model}:batchEmbedContents"
         requests = [{"model": f"models/{self.model}",
                      "content": {"parts": [{"text": t}]}}
                     for t in text]
@@ -892,88 +895,46 @@ class RerankResult(NamedTuple):
 
 
 class Reranker_Provider(HTTP_Provider):
-    type name = str
-    _registration_name: ClassVar[str]
-    model: str
-    max_documents: int = 200
-    PROVIDERS: dict[name, type['Reranker_Provider']] = {}
+    """A Cohere-style rerank endpoint.
 
-    @abstractmethod
-    async def rerank(self, query: str, documents: list[str], top_n: int) -> RerankResult:
-        """Rerank documents by relevance to query. Returns top_n results sorted by relevance."""
-        ...
-
-
-def register_reranker_provider(name: str):
-    """Class decorator to register a Reranker_Provider subclass by name."""
-    def decorator(cls: type[Reranker_Provider]) -> type[Reranker_Provider]:
-        cls._registration_name = name
-        Reranker_Provider.PROVIDERS[name] = cls
-        return cls
-    return decorator
-
-
-def reranker_provider(name: Reranker_Provider.name) -> Reranker_Provider:
-    """Instantiate a Reranker_Provider by name.
-    Checks PROVIDERS registry first, then dynamically loads from drivers/{name}.py."""
-    if name in Reranker_Provider.PROVIDERS:
-        return Reranker_Provider.PROVIDERS[name]()
-    path = pathlib.Path(__file__).parent / "drivers" / f"{name}.py"
-    if not path.exists():
-        raise ImportError(f"Reranker driver {name!r} not found in PROVIDERS or at {path}")
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load reranker driver {name!r} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.Reranker_Provider()
-
-
-class OpenAI_Reranker_Provider(Reranker_Provider):
-    """Reranker using a Cohere-style rerank endpoint.
-
-    Same base_url convention as OpenAI_Embedding_Provider: base_url includes the
-    API version segment; the provider posts to ``{base_url}/rerank``.
-    Fireworks lists the scored documents under ``data``; Cohere, Jina, vLLM,
-    llama.cpp and Infinity list the same entries under ``results``.
+    ``base_url`` includes the API version segment, as for OpenAI_Embedding_Provider;
+    the provider posts to ``{base_url}/rerank``. ``model`` is the canonical name,
+    translated per domain by the YAML embedding config.
     """
-    base_url: str
-    api_key: str | None = None
+    SETTINGS: ClassVar[str] = "reranker"
+    RETRIED: ClassVar[bool] = False
+    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("RERANKER_API_KEY",)
 
-    async def rerank(self, query: str, documents: list[str], top_n: int) -> RerankResult:
-        url = self.base_url.rstrip("/") + "/rerank"
+    def __init__(self, base_url: str, model: str, api_key: str | None = None) -> None:
+        from . import embedding_config as cfg
+        self.base_url = base_url
+        self._domain = _endpoint_domain(base_url)
+        self.model = cfg.api_model_name(self._domain, model)
+        self.api_key = api_key
+
+    async def rerank(self, query: str, documents: list[str], top_n: int,
+                     task: str) -> RerankResult:
+        """The top_n documents most relevant to query, best first. ``task`` is the
+        instruction to the model, sent where the endpoint takes one."""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        body = {"model": self.model, "query": query, "documents": documents, "top_n": top_n}
+        if self._domain == "api.fireworks.ai":
+            # Not for other servers: vLLM, llama.cpp and Infinity ignore a field they do
+            # not know, but Cohere and Jina do not document what they do with one.
+            body |= {"task": task, "return_documents": False}
         async with httpx.AsyncClient() as client:
-            resp = await client.post(url, json={
-                "model": self.model,
-                "query": query,
-                "documents": documents,
-                "top_n": top_n,
-            }, headers=headers, timeout=600)
+            resp = await client.post(self.base_url.rstrip("/") + "/rerank", json=body,
+                                     headers=headers, timeout=600)
             resp.raise_for_status()
             data = resp.json()
+        # Fireworks lists the scored documents under ``data``; Cohere, Jina, vLLM,
+        # llama.cpp and Infinity list the same entries under ``results``.
         results = data["data"] if "data" in data else data["results"]
-        results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)
-        return RerankResult(
-            [r["index"] for r in results[:top_n]],
-            [r["relevance_score"] for r in results[:top_n]],
-        )
-
-
-    # NOT the embedding key: this provider reads its own variable, so a user who set
-    # only EMBEDDING_API_KEY has a working embedder and a 401 reranker. Naming the
-    # embedding variable here would send them to edit a setting that changes nothing.
-    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("QWEN3_RERANKER_API_KEY",)
-
-
-@register_reranker_provider("qwen3-reranker-8b")
-class Qwen3_Reranker_8B(OpenAI_Reranker_Provider):
-    base_url = os.getenv("QWEN3_RERANKER_BASE_URL", "https://api.fireworks.ai/inference/v1")
-    api_key: str | None = os.getenv("QWEN3_RERANKER_API_KEY")
-    model = os.getenv("QWEN3_RERANKER_MODEL", "fireworks/qwen3-reranker-8b")
-    max_documents = 200
+        results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)[:top_n]
+        return RerankResult([r["index"] for r in results],
+                            [r["relevance_score"] for r in results])
 
 
 type key = bytes

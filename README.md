@@ -93,7 +93,7 @@ Written without a model (just `"ClaudeCode"`), the backend's own default model i
 The embedding model can be changed through three settings — the driver, the endpoint, and the model name:
 ```isabelle
 declare [[Semantic_Embedding.embedding_driver   = "OpenAI_Embedding_Provider",   (* most embedding providers speak the OpenAI-compatible protocol, so you will rarely need to change this *)
-          Semantic_Embedding.embedding_base_url = "https://api.fireworks.ai/inference",
+          Semantic_Embedding.embedding_base_url = "https://api.fireworks.ai/inference/v1",
           Semantic_Embedding.embedding_model    = "Qwen/Qwen3-Embedding-8B"]]
 ```
 Alternatively, the same three settings can be given as environment variables in `$(isabelle getenv -b ISABELLE_HOME_USER)/etc/settings`:
@@ -104,7 +104,7 @@ EMBEDDING_MODEL=...
 ```
 The Isabelle options take precedence: an environment variable is consulted only where the corresponding option is unset.
 
-If you self-host an embedding model (e.g. via vLLM or TGI), set `embedding_base_url` to your server's address and `embedding_model` to the model name it serves. If the server limits the number of texts in one request, also set `max_request_size` (§7.1): searches send up to 2,048 texts at once.
+If you self-host an embedding model (e.g. via vLLM or TGI), set `embedding_base_url` to your server's address, with the version segment its API has (§5.2), and `embedding_model` to the model name it serves. If the server limits the number of texts in one request, also set `max_request_size` (§7.1): searches send up to 2,048 texts at once.
 
 The system guarantees that the query and the stored entities are embedded by the same model. If you change `embedding_model`, all contextual entities will therefore be re-embedded with the new model before the next semantic search — this typically costs little. Changing only `embedding_base_url` while keeping `embedding_model` unchanged triggers no re-embedding.
 
@@ -120,11 +120,13 @@ Two drivers are currently available:
 
 ### 5.2 `embedding_base_url`
 
-The endpoint the embedding driver contacts, given **without** a `/v1` suffix (the driver appends `/v1/embeddings` itself). Examples:
+The endpoint the embedding driver contacts, given **with** its API version segment, as in the OpenAI SDK (the driver appends only `/embeddings`). Examples:
 
-- `https://api.fireworks.ai/inference` (default)
-- `https://api.openai.com`
-- `https://api.mistral.ai`
+- `https://api.fireworks.ai/inference/v1` (default)
+- `https://api.openai.com/v1`
+- `https://api.mistral.ai/v1`
+
+For the hosted endpoints listed in the embedding config file (§7.1), a URL without the version segment is refused with an error.
 
 ### 5.3 `embedding_model`
 
@@ -157,6 +159,27 @@ Every embedded text is cached on disk (`embed_cache` under the semantic DB direc
 EMBEDDING_CACHE_SIZE_GIB=6  # size cap of the embedding text cache, in GiB
 ```
 (default 6; decimals allowed). Entity texts stay for 3 days, the derived vectors of the local facts the link layer links at query time for 7 days; when the cap is reached, the least recently stored entries are evicted first, whatever their age, and are re-embedded when next needed.
+
+### 5.6 Reranker
+
+A reranker is a second model, which reads the query together with each of the best results of the vector search and puts them in a better order. It is off by default, and naming a model turns it on. With the default embedding provider, two lines in `$(isabelle getenv -b ISABELLE_HOME_USER)/etc/settings` configure both models:
+```
+EMBEDDING_API_KEY=...
+RERANKER_MODEL=Qwen/Qwen3-Reranker-8B
+```
+Then restart Isabelle. All the settings:
+
+| Environment variable | Isabelle option | Value |
+|---|---|---|
+| `RERANKER_MODEL` | `Semantic_Embedding.reranker_model` | the canonical name of the model; no reranking when neither is set |
+| `RERANKER_BASE_URL` | `Semantic_Embedding.reranker_base_url` | the endpoint, with its API version segment (default `https://api.fireworks.ai/inference/v1`) |
+| `RERANKER_API_KEY` | none | the API key of the endpoint |
+
+As for the embedding settings, the Isabelle options take precedence. When `RERANKER_API_KEY` is unset and both models are served by the same service (the same scheme, host and port in the two base URLs), `EMBEDDING_API_KEY` is used; it is never sent to another service.
+
+At Fireworks (0.20 dollars per million tokens, about 230 tokens a candidate), a search with 15 results costs about 0.0014 dollars more and takes about 0.5 s longer. What it brings is measured in §7.3.
+
+Any endpoint with a Cohere-style `/rerank` works: Fireworks, Cohere, Jina, vLLM, llama.cpp, Infinity. A model whose name at the endpoint differs from its canonical name needs an entry in the embedding config file (§7.1); `Qwen/Qwen3-Reranker-8B` at Fireworks has one.
 
 ## 6. The database
 
@@ -211,7 +234,7 @@ To use a new embedding model or a new provider endpoint, you must supply the fol
 - `max_request_size`  — the maximum number of texts sent in one embedding request batch (default 2048). Some endpoints enforce hard caps (e.g. Aliyun DashScope allows only 10)
 - `default_scores` — the fallback similarity scores `{score, local}` given to entities that have no embedding vector yet. `score` for ordinary entities, `local` for entities local to the current proof context. Default: `{0.0, 0.0}`.
 - `templates`, `task_description` — templates, task_description — the model-specific prompts that instruction-aware embedding models expect around queries and documents; see the [model card]() for the convention.
-- `providers.<domain>.normalization` — maps the canonical model name (i.e., the name seen in HugginFace) to the id that the endpoint expects;
+- `providers.<domain>.normalization` — maps the canonical model name (i.e., the name seen in HugginFace) to the id that the endpoint expects, for the embedding models and the reranker. A model missing here is looked up in the bundled template;
 - `providers.<domain>.batch` — its presence enables the OpenAI-style Batch API for that endpoint.
 
 The bundled [template](Isabelle_Semantic_Embedding/embedding_config_template.yaml) is an example.
@@ -232,4 +255,6 @@ declare [[infra_constant del Foo.bar]]      (* del undoes any of the above *)
 
 ### 7.3 Reranker
 
-A reranking stage after the vector search is implemented (option `Semantic_Embedding.reranker_model`) but disabled by default and currently unused: in our measurements it actually harms the retrieval performance.
+The reranker (§5.6) scores the best candidates of the vector search again, all of a search in one request, from the same texts that were embedded. For `k` results it is given `min(2k, 100)` candidates when `k < 100`, and `k` otherwise. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Scores are not cached. When a request fails, a warning says so and the search keeps the order of the embeddings.
+
+In our measurements with `Qwen/Qwen3-Reranker-8B` (261 judged searches of proof agents), the share of the right results that a search returns rises from 0.70 to 0.79 for 10 results (20 candidates), and from 0.76 to 0.83 for 15 results (30 candidates). Without the task sentence it rises to 0.75 and 0.80 only.

@@ -1,7 +1,8 @@
 # Embedding provider configuration.
 #
 # This file is consulted by the parametrized OpenAI_Embedding_Provider (and the
-# native Gemini_Embedding driver) in semantic_embedding.py. A user selects a
+# native Gemini_Embedding driver) in semantic_embedding.py, and for the reranker,
+# which takes its model id from `normalization` below. A user selects a
 # provider with three parameters -- driver, base_url, model -- and everything
 # model/endpoint specific lives here, keyed by the *canonical* model name
 # (the HuggingFace name where one exists, else the model's canonical id) and by
@@ -9,7 +10,8 @@
 #
 # On first run, semantic_embedding copies this template to
 #   $ISABELLE_HOME_USER/etc/embedding_config
-# Edit that copy to add models / endpoints; this template is the seed only.
+# Edit that copy to add models / endpoints. Of the template, only `normalization`
+# is still consulted then, for the models missing in the copy.
 
 # Per-model embedding vector dimension. Required for every model in use
 # (it determines the LMDB matrix shape). A missing entry is a hard error.
@@ -78,8 +80,8 @@ task_description: "Given a natural-language description, retrieve the most relev
 # Per-domain provider config. Key = the netloc of base_url
 # (e.g. "https://api.fireworks.ai/inference/v1" -> "api.fireworks.ai").
 #   normalization: maps canonical model name -> the model id this endpoint
-#                  expects in the API request body. Unlisted models pass through
-#                  unchanged.
+#                  expects in the API request body. A model missing here is looked
+#                  up in the bundled template, and else passes through unchanged.
 #   batch:         presence enables the OpenAI-style Batch API for this domain.
 #                  `dialect` selects the request/response shape (openai|mistral).
 #                  `endpoint` is a wire-protocol absolute path joined onto the
@@ -92,6 +94,7 @@ providers:
       Qwen/Qwen3-Embedding-8B: fireworks/qwen3-embedding-8b
       harrier-oss-v1-27b: fireworks/harrier-oss-v1-27b
       llama-nv-embed-reasoning-3b: fireworks/llama-nv-embed-reasoning-3b
+      Qwen/Qwen3-Reranker-8B: fireworks/qwen3-reranker-8b
 
   api.openai.com:
     normalization: {}        # OpenAI model ids are already canonical

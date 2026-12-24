@@ -255,6 +255,29 @@ def test_lookup_returns_the_experiences_of_the_hosts_category(world):
     assert found(experience_category="proof") == ["g", "p"]
 
 
+def test_the_rerankers_task_names_the_experiences(world, monkeypatch):
+    p, g, f = store_both(world)
+    tasks = []
+
+    class Rerank:
+        async def rerank(self, query, docs, k, task):
+            tasks.append(task)
+            return SE.RerankResult([1, 0], [0.9, 0.8])
+
+    async def get_reranker(ctxt):
+        return Rerank()
+
+    monkeypatch.setattr(world.store, "_get_reranker", get_reranker)
+    kinds = [EntityKind.EXPERIENCE, EntityKind.THEOREM]
+    results, _, _ = run(world.store.lookup("When g.", 10, kinds,
+                                           S.Semantic_Vector_Store.Restricted([]),
+                                           interpret_in_auto_embed=False,
+                                           ctxt="ctxt", experience_category="proof"))
+    assert [r.name for _, r in results] == ["p", "g"]            # the reranker's order
+    [task] = tasks
+    assert task.endswith(" Isabelle/HOL experiences and theorems")
+
+
 # --- §4.2 and §4.3: writing -------------------------------------------------------
 
 @pytest.mark.parametrize("field", ["name", "when_to_use", "experience"])

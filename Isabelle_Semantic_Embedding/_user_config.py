@@ -14,7 +14,9 @@ for the life of the process.
 SEEDING ONLY EVER CREATES A MISSING FILE.  A key added to a template later does
 not reach a user who already has the file, so a template is not a defaults layer.
 Read every optional key through a default written in code (see ``snapshot_sync``'s
-``DEFAULT_*``); the template exists to show a new user what is settable.
+``DEFAULT_*``); the template exists to show a new user what is settable.  The one
+exception is the model ids of the providers, which no code may name: they fall back
+on the template itself (``embedding_config.api_model_name``).
 """
 from __future__ import annotations
 
@@ -62,11 +64,19 @@ class User_Config:
         self._env_var = env_var
         self._locate = locate
         self._data: dict | None = None
+        self._template_data: dict | None = None
         self._source: pathlib.Path | None = None
 
     def template_path(self) -> pathlib.Path:
         """The bundled template a first run seeds from (and falls back to)."""
         return self._template
+
+    def template(self) -> dict:
+        """The values of the bundled template, loaded once."""
+        if self._template_data is None:
+            with open(self._template, "r", encoding="utf-8") as f:
+                self._template_data = yaml.safe_load(f)
+        return self._template_data
 
     def path(self) -> 'pathlib.Path | None':
         override = os.getenv(self._env_var)

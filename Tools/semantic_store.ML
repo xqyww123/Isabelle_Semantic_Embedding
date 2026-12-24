@@ -175,9 +175,15 @@ signature SEMANTIC_STORE = sig
      EMBEDDING_MODEL (default Qwen/Qwen3-Embedding-8B). *)
   val embedding_model : string Config.T
 
-  (* Config option: reranker model name for re-ranking search results.
-     Empty string means disabled (use env var RERANKER_MODEL or no reranking). *)
+  (* Config option: canonical name of the model that reranks search results.
+     Empty string means use the environment variable RERANKER_MODEL (default none:
+     no reranking). *)
   val reranker_model : string Config.T
+
+  (* Config option: base_url of the reranker's endpoint.
+     Empty string means use the environment variable RERANKER_BASE_URL
+     (default the Fireworks endpoint). *)
+  val reranker_base_url : string Config.T
 
   (* Config option: agent backend + model for semantic interpretation, as one
      "<Driver>[.<model>]" string (e.g. "Codex.gpt-5.5").  Empty string means use
@@ -336,6 +342,12 @@ val reranker_model = Attrib.setup_config_string
 val _ = Config.register_rpc_option
           \<^unchecked_name>\<open>Semantic_Embedding.reranker_model\<close>
           (Config.string_value reranker_model)
+
+val reranker_base_url = Attrib.setup_config_string
+  \<^binding>\<open>reranker_base_url\<close> (K "")
+val _ = Config.register_rpc_option
+          \<^unchecked_name>\<open>Semantic_Embedding.reranker_base_url\<close>
+          (Config.string_value reranker_base_url)
 
 (* Agent backend + model for semantic interpretation, as one "<Driver>[.<model>]"
    string (e.g. "Codex.gpt-5.5"); the model part is optional and defaults to that
