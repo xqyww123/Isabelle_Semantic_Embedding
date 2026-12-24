@@ -403,6 +403,11 @@ requirements:
     # installed it must be newer than 2026.12.13.1540, the last payload of snapshot format
     # "2", whose keys this library no longer computes: it would ignore that payload.
     - isabelle-semantic-data >2026.12.13.1540
+    # NOT a dependency -- but IF isabelle-minilang (AoA) is installed it must register the
+    # callbacks of declared experiences: this library asks Experience.declared_digest at
+    # every experience search and write, and an older AoA answers "Unknown callback", which
+    # ends the run.
+    - isabelle-minilang >=0.7.2
 
 tests:
   - python:
