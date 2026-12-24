@@ -29,7 +29,7 @@ step 1), and step 4 deletes it.
 1. An environment with the **channel's own library**, so the export is the one that users' libraries read:
 
    ```sh
-   micromamba create -y -p ./env --override-channels -c https://conda-ci.qiyuan.me -c conda-forge python=3.12 "isabelle-semantic-embedding>=0.8.0" huggingface_hub zstd
+   micromamba create -y -p ./env --override-channels -c https://conda-ci.qiyuan.me -c conda-forge python=3.12 "isabelle-semantic-embedding>=0.9.0" huggingface_hub zstd
    ```
 2. The data recipe depends on one version of `isabelle-afp`, which must be the AFP that the records were collected
    from. Take its version from `conda/isabelle-semantic-data/recipe.yaml`, install the package, and compare it with the

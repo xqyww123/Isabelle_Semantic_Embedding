@@ -124,6 +124,13 @@ def record_constituent_hashes(raw: bytes) -> 'set[bytes] | None':
     return {bytes(h) for _, h in vals[5]}
 
 
+def record_is_declared(key: bytes, raw: bytes) -> bool:
+    """Whether a stored record is a declared experience's
+    (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2)."""
+    return (len(key) == 32 and key[16] == int(EntityKind.EXPERIENCE)
+            and bool(unpack_fields(raw)[F_DECLARED]))
+
+
 async def excluded_theory_names(connection: Connection) -> list[str]:
     """Long names of the theories excluded from interpretation and from entity
     enumeration.  ML owns the list (`base_theories` in semantic_store.ML); callers
@@ -164,8 +171,9 @@ _WRITE_BATCH: int = 10_000
 # `unpack_fields`' padding destroys exactly the tuple-length signal
 # migrate_entity_positions._scan and the reached/not-reached audits exist to
 # read -- those keep reading len(msgpack.unpackb(raw)) raw.
-RECORD_FIELD_COUNT = 17   # keep equal to _encode's field count below
+RECORD_FIELD_COUNT = 18   # keep equal to _encode's field count below
 F_KIND, F_NAME, F_INTERPRETATION, F_POSITION, F_FROM_COLLECTION = 0, 1, 3, 12, 13
+F_DECLARED = 17
 
 
 # An experience's category (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3): how to
@@ -397,6 +405,11 @@ class _Semantic_DB:
         # None for every other kind and on every record written before this field
         # existed.  Read it through experience_category_of.
         experience_category: 'str | None' = None
+        # EXPERIENCE-only: True for a declared experience, the cache of a declaration
+        # in a theory (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2); None for one an
+        # agent wrote, for every other kind, and on every record written before this
+        # field existed.  No index lists a declared record.
+        declared: 'bool | None' = None
         # A display record's entities block (ai-artifacts/LINK_LAYER_PLAN.md §2, D50):
         # document_text_of appends it and no renderer prints it -- the mirror image
         # of `experience`.  None on every stored record: a display record is built
@@ -494,11 +507,11 @@ class _Semantic_DB:
 
     @staticmethod
     def _decode(raw: bytes) -> 'Record':
-        """Decode a stored record.  Records with fewer than 17 fields read with the
+        """Decode a stored record.  Records with fewer than 18 fields read with the
         missing trailing fields (locale_provenance, theory_constituents, experience,
         goal_patterns, semantic_digest, deps, version, interpreted_at, position,
         from_collection, baseline_interpretation, migrated_from,
-        experience_category) = None.
+        experience_category, declared) = None.
 
         The codec is positional tail-append (8 -> 12 with the incremental
         invalidation fields, CHECK_OUTDATE_PLAN.md §3.1; 12 -> 13 with the entity
@@ -507,14 +520,17 @@ class _Semantic_DB:
         baseline_interpretation, ai-artifacts/SEMANTIC_CHANGE_GATE_PLAN.md §6.1;
         15 -> 16 with migrated_from, ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §8;
         16 -> 17 with experience_category,
-        ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.1).
+        ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.1; 17 -> 18 with declared,
+        ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2).
         NB code from before the 12-field
         codec truncates at [:8] and would DROP the four incremental fields on its
-        next write of the record, and code from before the 13- to 17-field
+        next write of the record, and code from before the 13- to 18-field
         codecs drops `position` / `from_collection` / `baseline_interpretation` /
-        `migrated_from` / `experience_category` the same way -- do not run an
-        older build against a store that has them.  (A build from before the
-        17-field codec also reads a formalization experience as a proof one.)
+        `migrated_from` / `experience_category` / `declared` the same way -- do not
+        run an older build against a store that has them.  (A build from before the
+        17-field codec also reads a formalization experience as a proof one, and one
+        from before the 18-field codec reads a declared experience as one an agent
+        wrote: its index rebuild would list it.)
 
         LEGACY (experiences written before goal_patterns became a real field): their
         patterns are a JSON list packed into ``expr``.  Unpack them HERE, at the storage
@@ -524,7 +540,8 @@ class _Semantic_DB:
         vals = unpack_fields(raw)
         (kind, name, expr, sem, prov_raw, consts_raw, experience, pats_raw,
          digest_raw, deps_raw, version, interpreted_at, position_raw,
-         from_coll_raw, baseline_raw, migrated_raw, category_raw) = vals[:RECORD_FIELD_COUNT]
+         from_coll_raw, baseline_raw, migrated_raw, category_raw,
+         declared) = vals[:RECORD_FIELD_COUNT]
         d = _Semantic_DB._dec
         pats = [d(p) for p in pats_raw] if pats_raw is not None else None
         if pats is None and kind == int(EntityKind.EXPERIENCE) and expr is not None:
@@ -568,7 +585,8 @@ class _Semantic_DB:
                                    d(from_coll_raw) if from_coll_raw is not None else None,
                                    d(baseline_raw) if baseline_raw is not None else None,
                                    bytes(migrated_raw) if migrated_raw is not None else None,
-                                   d(category_raw) if category_raw is not None else None)
+                                   d(category_raw) if category_raw is not None else None,
+                                   declared)
 
     @staticmethod
     def _encode(record: 'Record') -> bytes:
@@ -596,7 +614,8 @@ class _Semantic_DB:
                               record.from_collection,
                               record.baseline_interpretation,
                               record.migrated_from,
-                              record.experience_category))  # type: ignore[return-value]
+                              record.experience_category,
+                              record.declared))  # type: ignore[return-value]
 
     # --- the global version counter (CHECK_OUTDATE_PLAN.md §3.3) ---
     # One single-byte key, NOT a Record.  Length keeps it apart from everything
@@ -1263,7 +1282,9 @@ class _Semantic_DB:
         """``(key, constituent theory hashes)`` for every EXPERIENCE record among
         the raw ``(key, value)`` items that an index lists: all but a record whose
         copy in a later generation is among them too (the copy's ``migrated_from``
-        names it; the copy is listed in its place, `MigrationContext.move_experiences`).
+        names it; the copy is listed in its place, `MigrationContext.move_experiences`),
+        and a declared one, which a search takes from its context
+        (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2).
         The caller chooses the items: a layer's cursor, or what an export ships.
 
         Experience keys are XOR-prefixed (32 bytes, kind tag at byte 16), so they
@@ -1281,6 +1302,8 @@ class _Semantic_DB:
             if is_tombstone(val):
                 continue
             rec = _Semantic_DB._decode(bytes(val))
+            if rec.declared:
+                continue
             entries.append((key, [h for _, h in (rec.theory_constituents or [])]))
             if rec.migrated_from is not None:
                 moved.add(rec.migrated_from)
@@ -2299,26 +2322,35 @@ class Semantic_Vector_Store(Vector_Store):
                                ) -> 'dict[universal_key, float]':
         """Available experience memories of ``category`` → hit_rate.
 
-        A formalization experience is global (no constituents): the candidates are
-        the ``_GLOBAL`` bucket's experiences of that category, each with hit_rate
-        1.0, and nothing is asked of Isabelle
+        A formalization experience an agent wrote is global (no constituents): the
+        candidates are the ``_GLOBAL`` bucket's experiences of that category, each
+        with hit_rate 1.0, and nothing is asked of Isabelle for them
         (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.3).
 
-        A proof experience (Python-driven availability, §3): available iff every
-        theory in its constituent list is loaded.  We get the loaded theory
-        hashes from ML (Context.loaded_theory_hashes), take the inverted-index
-        candidates that mention any loaded theory, then keep those whose FULL
-        constituent set is loaded.  hit_rate is the fraction of query
+        A proof experience an agent wrote (Python-driven availability, §3):
+        available iff every theory in its constituent list is loaded.  We get the
+        loaded theory hashes from ML (Context.loaded_theory_hashes), take the
+        inverted-index candidates that mention any loaded theory, then keep those
+        whose FULL constituent set is loaded.  hit_rate is the fraction of query
         ``term_patterns`` matched (ML Context.experiences, relaxed bidirectional
         subterm; only >0 returned).  With no term_patterns every available
         experience gets 1.0 (pure semantic ranking; the boost is disabled
-        downstream)."""
+        downstream).
+
+        Either category adds the experiences declared in ``ctxt``
+        (``declared_experiences``; ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §6.1):
+        a formalization one with hit_rate 1.0, a proof one through the same
+        Context.experiences call."""
         from .experience_index import Experience_Index
+        from .experience_store import declared_experiences
+        conn = self.connection
         if category == "formalization":
             keys = sorted(Experience_Index.candidates(set()))
-            return {uk: 1.0 for uk, rec in zip(keys, Semantic_DB.get_many(keys))
+            hits = {uk: 1.0 for uk, rec in zip(keys, Semantic_DB.get_many(keys))
                     if rec is not None and experience_category_of(rec) == category}
-        conn = self.connection
+            if conn is not None:
+                hits |= dict.fromkeys(await declared_experiences(conn, ctxt, category), 1.0)
+            return hits
         if conn is None:
             return {}
         raw = await conn.callback("Context.loaded_theory_hashes", ctxt)
@@ -2331,6 +2363,8 @@ class Semantic_Vector_Store(Vector_Store):
                 continue
             if all(h in loaded for _, h in rec.theory_constituents):
                 available.append((uk, rec.goal_patterns or []))
+        available += [(uk, rec.goal_patterns or [])
+                      for uk, rec in (await declared_experiences(conn, ctxt, category)).items()]
         if not available:
             return {}
         if not term_patterns:

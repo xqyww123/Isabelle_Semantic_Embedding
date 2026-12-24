@@ -61,11 +61,12 @@ jobs:
         shell: bash -l {0}
         run: |
           set -euo pipefail
-          # The RELEASED library, from the channel it will be consumed with, at the data
-          # package's own floor: dispatching before a compatible library is published
-          # must fail HERE, loudly.
+          # The RELEASED library, from the channel it will be consumed with, at the
+          # exporter's floor, above the data package's own: from 0.9.0 the export withholds
+          # declared experiences (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §5.5).
+          # Dispatching before a compatible library is published must fail HERE, loudly.
           conda install -y -c https://conda-ci.qiyuan.me -c conda-forge \
-            "isabelle-semantic-embedding>=0.8.0"
+            "isabelle-semantic-embedding>=0.9.0"
           python -m pip install --quiet huggingface_hub zstandard
           isabelle-semantics --help >/dev/null
 

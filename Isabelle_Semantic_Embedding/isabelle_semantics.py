@@ -426,9 +426,11 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
     removals with their constituents, any_system_resident, the records found
     at `experience_keys`).
 
-    `include_experiences=False` leaves EXPERIENCE records untouched (prune's
-    scope, CHECK_OUTDATE_PLAN §10: experience retrieval walks the bucket index,
-    not recomputed keys, so old-generation constituents do not strand them)."""
+    `include_experiences=False` leaves the EXPERIENCE records an agent wrote
+    untouched (prune's scope, CHECK_OUTDATE_PLAN §10: experience retrieval walks
+    the bucket index, not recomputed keys, so old-generation constituents do not
+    strand them).  A declared experience is a cache under its theory's hash and
+    goes with that generation (DECLARED_EXPERIENCE_PLAN.md §5.4)."""
     from Isabelle_RPC_Host.universal_key import EntityKind
     from Isabelle_Semantic_Embedding.experience_store import migrated_from_chain
     from Isabelle_Semantic_Embedding.semantics import Semantic_DB, record_constituent_hashes
@@ -446,11 +448,11 @@ def _collect_removal(resolved_set: set[bytes], tombstoned_keys: set[bytes],
     def visit(key: bytes, val: bytes, in_system: bool) -> None:
         nonlocal any_system_resident
         is_exp = len(key) == 32 and key[16] == exp_tag
-        if is_exp and not include_experiences:
-            return
         if is_exp:
-            if key not in experiences:
-                experiences[key] = Semantic_DB._decode(val)
+            rec = experiences.get(key) or Semantic_DB._decode(val)
+            if not (include_experiences or rec.declared):
+                return
+            experiences[key] = rec
             if in_system:
                 system_experiences.add(key)
         if key in keys_to_tomb:
@@ -684,7 +686,8 @@ def cmd_prune(args: argparse.Namespace) -> None:
     A "generation" is one persistent hash the theory-hash registry has seen for
     a theory name and that still owns records in the semantic store.  The
     newest --keep generations (by registry timestamp) survive; the rest are
-    handed to the shared removal engine.  EXPERIENCE records are out of scope.
+    handed to the shared removal engine.  The EXPERIENCE records an agent wrote
+    are out of scope; a declared one goes with its generation.
     DEFAULT IS A DRY RUN: nothing is deleted without --apply."""
     # --current-from repl: DELIBERATELY UNIMPLEMENTED (user decision,
     # 2026-07-28).  What it would be: instead of trusting the registry's

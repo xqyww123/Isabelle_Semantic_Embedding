@@ -1,8 +1,10 @@
 """Experiences of two categories (ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §12, the
 tests of §9 steps 1 and 2): the record's category, the key and the document text,
 reading by category, writing through write_experience and its rule, the embedding
-service failing, and isabelle-semantics' experiences / remove / orphans.  An isolated
-layered DB, a fake connection and a fake provider; no Isabelle, no API.
+service failing, and isabelle-semantics' experiences / remove / orphans.  Declared
+experiences (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §16, the engine's part): reading
+them, what travels, their records, the duplicate check, prune / remove / the export.
+An isolated layered DB, a fake connection and a fake provider; no Isabelle, no API.
 Run with  python -m pytest contrib/Semantic_Embedding/tests/test_formalization_experience.py
 """
 import asyncio
@@ -27,6 +29,7 @@ from layered_db import cache, mk_system, reset_singletons  # noqa: F401
 
 D = 64
 A_HASH = bytes.fromhex("22" * 16)
+B_HASH = bytes.fromhex("44" * 16)
 
 
 def run(coro):
@@ -41,10 +44,17 @@ def vec(text: str) -> np.ndarray:
     return v / np.linalg.norm(v)
 
 
+def declared_digest(entries: list) -> bytes:
+    """The fake Experience.declared_digest of some declarations: empty for none."""
+    return hashlib.sha256(b"".join(sorted(e[0] for e in entries))).digest()[:16] if entries else b""
+
+
 class FakeConnection:
     """Answers Experience.constituents with `constituents` (or every pattern
-    containing "BAD" as unreadable), Context.loaded_theory_hashes with `loaded`, and
-    Context.experiences with hit rate 1 for each candidate; counts every callback."""
+    containing "BAD" as unreadable), Context.loaded_theory_hashes with `loaded`,
+    Context.experiences with hit rate 1 for each candidate, and the three callbacks
+    of declared experiences from `declared`, (ctxt, category) -> the records
+    Experience.declared_records answers; counts every callback."""
 
     def __init__(self):
         self.calls: list[str] = []
@@ -52,6 +62,8 @@ class FakeConnection:
         self.read_in: list = []          # the (ctxt, patterns) of Experience.constituents
         self.constituents = [("Tst.A", A_HASH)]
         self.loaded = [A_HASH]
+        self.declared: dict = {}
+        self.experiences_asked: list = []     # the candidates of Context.experiences
         self.store = None
         self.request_state = {}
 
@@ -66,7 +78,17 @@ class FakeConnection:
             return self.loaded
         if name == "Context.experiences":
             _ctxt, (_pats, available) = arg
+            self.experiences_asked.append(available)
             return [(uk, 1.0) for uk, _ in available]
+        if name == "Experience.declared_digest":
+            return declared_digest(self.declared.get(arg, []))
+        if name == "Experience.declared_keys":
+            entries = self.declared.get(arg, [])
+            return declared_digest(entries), [e[0] for e in entries]
+        if name == "Experience.declared_records":
+            ctxt, keys = arg
+            return [e for (c, _), entries in self.declared.items() if c == ctxt
+                    for e in entries if e[0] in keys]
         if name == "Semantic_Store.excluded_theory_names":
             return []
         return [], []
@@ -108,6 +130,7 @@ def world(cache, tmp_path):  # noqa: F811
 
     embed_cache = diskcache.Cache(str(tmp_path / "embed_cache"), size_limit=1 << 24)
     SE.Embedding_Provider._cache = embed_cache
+    ES._declared_keys.clear()
     conn = FakeConnection()
     conn.store = S.Semantic_Vector_Store(emb_provider=Provider(), connection=conn)
     yield conn
@@ -149,11 +172,17 @@ def test_a_record_of_sixteen_fields_reads_as_a_proof_experience():
     assert old == rec
 
 
+def test_a_record_of_seventeen_fields_reads_as_an_agents():
+    rec = exp_record("formalization")
+    raw = S.pack_fields(msgpack.unpackb(S.Semantic_DB._encode(rec))[:17])
+    assert S.Semantic_DB._decode(raw) == rec and rec.declared is None
+
+
 @pytest.mark.parametrize("category", ["proof", "formalization"])
 def test_each_category_decodes_to_what_was_encoded(category):
     rec = exp_record(category)
     raw = S.Semantic_DB._encode(rec)
-    assert len(msgpack.unpackb(raw)) == S.RECORD_FIELD_COUNT == 17
+    assert len(msgpack.unpackb(raw)) == S.RECORD_FIELD_COUNT == 18
     assert S.Semantic_DB._decode(raw) == rec
     assert S.experience_category_of(S.Semantic_DB._decode(raw)) == category
 
@@ -206,7 +235,7 @@ def test_each_category_reads_its_own_experiences(world):
     p, g, f = store_both(world)
     world.calls.clear()
     assert run(world.store._experience_hits(["g ?y", "h ?z"], "ctxt", "formalization")) == {f: 1.0}
-    assert world.calls == []                       # no round trip to Isabelle
+    assert world.calls == ["Experience.declared_digest"]     # the one round trip: the declarations
     assert run(world.store._experience_hits([], "ctxt", "proof")) == {p: 1.0, g: 1.0}
 
 
@@ -269,7 +298,7 @@ def test_a_formalization_experience_needs_no_constituents(world):
                                 ctxt="theory_slot")
     assert world.store_contexts == ["theory_slot"]
     assert isinstance(outcome, ES.Saved) and created == {"card": outcome.key}
-    assert world.calls == []
+    assert world.calls == ["Experience.declared_digest"]     # for the duplicate check
     rec = S.Semantic_DB[outcome.key]
     assert rec.theory_constituents == [] and rec.goal_patterns is None
     assert rec.experience_category == "formalization"
@@ -584,3 +613,193 @@ def test_orphans_skips_a_global_experience(world, cache, monkeypatch, capsys):  
     use_cli_paths(monkeypatch, cache)
     cli.cmd_orphans(Namespace(system=False, limit=10))
     assert "No orphans" in capsys.readouterr().out
+
+
+# --- declared experiences (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §16) -----------
+
+def declared(category, name, when="When d.", experience="Do d.", patterns=None,
+             thy=("Tst.B", B_HASH)):
+    """A declaration as Experience.declared_records answers it: key, name, the two
+    texts, the patterns as written, (recorded theory, its hash)."""
+    patterns = (patterns or ["d ?x"]) if category == "proof" else []
+    digest = hashlib.sha256(f"{category}|{name}|{when}|{experience}|{patterns}".encode()).digest()
+    return (thy[1] + bytes([int(EntityKind.EXPERIENCE)]) + digest[:15],
+            name, when, experience, patterns, thy)
+
+
+def declare(conn, ctxt, category, *entries):
+    conn.declared[(ctxt, category)] = list(entries)
+
+
+def hits(conn, category, ctxt="ctxt", patterns=()):
+    return run(conn.store._experience_hits(list(patterns), ctxt, category))
+
+
+def test_a_search_finds_the_declared_experiences_of_its_category(world):
+    f = declared("formalization", "df", "When df.")
+    p = declared("proof", "dp", "When dp.")
+    declare(world, "ctxt", "formalization", f)
+    declare(world, "ctxt", "proof", p)
+    assert hits(world, "formalization") == {f[0]: 1.0}
+    assert hits(world, "proof") == {p[0]: 1.0}
+    assert hits(world, "proof", patterns=["d ?y"]) == {p[0]: 1.0}
+    assert world.experiences_asked[-1] == [(p[0], ["d ?x"])]
+    rec = S.Semantic_DB[f[0]]
+    assert rec.declared is True and rec.theory_constituents == [("Tst.B", B_HASH)]
+    assert rec.goal_patterns is None and S.experience_category_of(rec) == "formalization"
+    assert S.Semantic_DB[p[0]].goal_patterns == ["d ?x"]
+    assert not {f[0], p[0]} & Experience_Index.all_keys()
+    S.Semantic_DB.rebuild_experience_index()                     # the scan skips them
+    assert not {f[0], p[0]} & Experience_Index.all_keys()
+
+
+def test_beside_the_agents_experiences(world):
+    p, g, f = store_both(world)
+    d = declared("formalization", "df", "When df.")
+    declare(world, "ctxt", "formalization", d)
+    assert hits(world, "formalization") == {f: 1.0, d[0]: 1.0}
+
+
+def test_what_travels(world):
+    f = declared("formalization", "df", "When df.")
+    world.calls.clear()
+    assert hits(world, "formalization") == {}
+    assert world.calls == ["Experience.declared_digest"]          # nothing declared
+    declare(world, "ctxt", "formalization", f)
+    world.calls.clear()
+    hits(world, "formalization")
+    assert world.calls == ["Experience.declared_digest", "Experience.declared_keys",
+                           "Experience.declared_records"]
+    world.calls.clear()
+    assert hits(world, "formalization") == {f[0]: 1.0}
+    assert world.calls == ["Experience.declared_digest"]          # the same context again
+    declare(world, "other", "formalization", f)
+    world.calls.clear()
+    assert hits(world, "formalization", ctxt="other") == {f[0]: 1.0}
+    assert world.calls == ["Experience.declared_digest"]          # the same declarations
+    ES._declared_keys.clear()                                     # another host process
+    world.calls.clear()
+    hits(world, "formalization")
+    assert world.calls == ["Experience.declared_digest", "Experience.declared_keys"]
+
+
+def test_a_changed_declaration_is_a_new_key(world):
+    old = declared("formalization", "df", "When df.")
+    declare(world, "ctxt", "formalization", old)
+    hits(world, "formalization")
+    new = declared("formalization", "df", "When df, changed.")
+    declare(world, "ctxt", "formalization", new)
+    assert hits(world, "formalization") == {new[0]: 1.0}
+
+
+def test_the_texts_are_stored_in_unicode_as_a_block(world):
+    f = declared("formalization", "df", "When \\<forall>x.", "First line.\n      Second line.")
+    declare(world, "ctxt", "formalization", f)
+    hits(world, "formalization")
+    rec = S.Semantic_DB[f[0]]
+    assert rec.interpretation == "When ∀x." and rec.experience == "First line.\nSecond line."
+
+
+def test_lookup_embeds_a_declared_experience_it_stored(world):
+    f = declared("formalization", "df", "When df.")
+    declare(world, "ctxt", "formalization", f)
+    results, _, _ = run(world.store.lookup("When df.", 10, [EntityKind.EXPERIENCE],
+                                           interpret_in_auto_embed=False, ctxt="ctxt",
+                                           experience_category="formalization"))
+    assert [r.name for _, r in results] == ["df"]
+    with SE._get_lmdb_env(world.store.path).begin() as txn:
+        assert txn.get(f[0])                                     # its vector
+
+
+def test_a_write_is_compared_with_the_declarations_of_its_context(world):
+    d = declared("formalization", "card_of_infinite_set", "Same situation.")
+    declare(world, "theory_slot", "formalization", d)
+    a, _, _ = write(world, "formalization", "a", "Same situation.", ctxt="elsewhere")
+    assert isinstance(a, ES.Saved)                               # not declared there
+    refused, pending, created = write(world, "formalization", "card_lemmas", "Same situation.",
+                                      "Other.", ctxt="theory_slot")
+    assert isinstance(refused, ES.Possible_Duplicate)
+    assert sorted((r.name, r.declared) for _, r in refused.overlap) == [
+        ("a", None), ("card_of_infinite_set", True)]
+    assert pending == ES.Pending_Refusal("card_lemmas", {"a": {a.key}})   # no declared one
+    confirmed, cleared, _ = write(world, "formalization", "card_lemmas", "Same situation.",
+                                  "Other.", created=created, pending=pending, ctxt="theory_slot")
+    assert isinstance(confirmed, ES.Saved) and cleared is None
+
+
+def test_a_write_under_a_declared_name_never_replaces_it(world):
+    d = declared("formalization", "card", "Same situation.")
+    declare(world, "theory_slot", "formalization", d)
+    refused, pending, created = write(world, "formalization", "card", "Same situation.", "Mine.",
+                                      ctxt="theory_slot")
+    assert isinstance(refused, ES.Possible_Duplicate)
+    assert pending == ES.Pending_Refusal("card", {})
+    saved, _, _ = write(world, "formalization", "card", "Same situation.", "Mine.",
+                        created=created, pending=pending, ctxt="theory_slot")
+    assert isinstance(saved, ES.Saved)
+    again, _, _ = write(world, "formalization", "card", "Same situation.", "Mine, better.",
+                        created=created, ctxt="theory_slot")
+    assert again == ES.Updated(again.key)                        # the agent's own one
+    assert S.Semantic_DB[d[0]] is not None and S.Semantic_DB[d[0]].experience == "Do d."
+
+
+def test_prune_takes_the_declared_experiences_of_a_pruned_generation(world, cache, monkeypatch):  # noqa: F811
+    from layered_db import reg, write_user_registry
+    old, new = bytes.fromhex("46" * 16), B_HASH
+    write_user_registry({old: reg("Tst.B", 1), new: reg("Tst.B", 2)})
+    for h in (old, new):
+        S.Semantic_DB[h + bytes([int(EntityKind.CONSTANT)]) + b"Tst.c"] = S.SemanticRecord(
+            EntityKind.CONSTANT, "Tst.c", "t", "C.")
+    d_old = declared("formalization", "df", "When df.", thy=("Tst.B", old))
+    d_new = declared("formalization", "df", "When df.", thy=("Tst.B", new))
+    declare(world, "ctxt", "formalization", d_old, d_new)
+    hits(world, "formalization")
+    agents = ES.experience_key("proof", [("Tst.B", old)], "p", "When p.", "Do this.", ["f ?x"])
+    run(ES.put_experience(world.store, agents,
+                          exp_record("proof", "p", "When p.", consts=[("Tst.B", old)])))
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_prune(Namespace(all=False, identifiers=["Tst.B"], keep=1, apply=True, yes=True,
+                            no_backup=True, current_from="store"))
+    reset_singletons()
+    assert S.Semantic_DB.contains([d_old[0], d_new[0], agents]) == [False, True, True]
+
+
+def test_remove_a_theory_takes_its_declared_experiences(world, cache, monkeypatch, capsys):  # noqa: F811
+    from layered_db import reg, write_user_registry
+    d = declared("formalization", "df", "When df.")
+    declare(world, "ctxt", "formalization", d)
+    hits(world, "formalization")
+    write_user_registry({B_HASH: reg("Tst.B", 1)})
+    use_cli_paths(monkeypatch, cache)
+    cli.cmd_remove(Namespace(identifiers=["Tst.B"], force=True))
+    reset_singletons()
+    assert S.Semantic_DB[d[0]] is None
+    ES._declared_keys.clear()
+    assert hits(world, "formalization") == {d[0]: 1.0}           # stored again
+
+
+def test_the_export_withholds_a_declared_experience(world):
+    d = declared("formalization", "df", "When df.")
+    declare(world, "ctxt", "formalization", d)
+    hits(world, "formalization")
+    rec = S.Semantic_DB[d[0]]
+    assert SS._withheld_reason()(d[0], S.Semantic_DB._encode(rec)) == "declared"
+    assert SS._ships_predicate()(d[0], S.Semantic_DB._encode(rec._replace(declared=None)))
+
+
+def test_a_declared_record_does_not_sway_the_generation_check(world):
+    old, new = bytes.fromhex("46" * 16), B_HASH
+    generations = {"Tst.B": [(new, 2), (old, 1)]}
+    # of an old generation: no refusal
+    declare(world, "ctxt", "formalization",
+            declared("formalization", "df", "When df.", thy=("Tst.B", old)))
+    hits(world, "formalization")
+    SS._check_current_interpreted(generations, {new})
+    # under the new hash, beside an older record: the refusal still comes
+    S.Semantic_DB[old + bytes([int(EntityKind.CONSTANT)]) + b"Tst.c"] = S.SemanticRecord(
+        EntityKind.CONSTANT, "Tst.c", "t", "C.")
+    declare(world, "ctxt", "formalization",
+            declared("formalization", "dg", "When dg.", thy=("Tst.B", new)))
+    hits(world, "formalization")
+    with pytest.raises(SS.SnapshotError, match="1 theory is not fully interpreted"):
+        SS._check_current_interpreted(generations, {new})

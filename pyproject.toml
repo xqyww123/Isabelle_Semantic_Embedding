@@ -71,7 +71,10 @@ dependencies = [
     # statement's sort classes, the key scheme of snapshot format "3"; and
     # experience_store.write_experience unpacks the pair that the callback
     # Experience.constituents answers from 0.7.0.
-    "isabelle-rpc>=0.7.0",
+    # >=0.8.0, not >=0.7.0: experience_store.declared_experiences unpacks the answers
+    # of the callbacks Experience.declared_digest, declared_keys and declared_records,
+    # which isabelle-rpc has from 0.8.0 (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §5.6).
+    "isabelle-rpc>=0.8.0",
     "rocksdict",
     # Floor, not a pin. liblmdb 0.9.35 (bundled in py-lmdb 2.x) carries no
     # corruption regression over 0.9.29 -- the arc trends safer. The ONE release to

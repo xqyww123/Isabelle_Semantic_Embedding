@@ -833,6 +833,9 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     (`theory_hash_registry.current_hashes`).  A hash the registry does not know is not
     withheld, so `_check_registry_covers` refuses it.
 
+    ``"declared"`` (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §5.5): a declared
+    experience's record, a cache that a machine with the heap writes again.
+
     Registry and theory-status keys, 16-byte hashes, follow the same test.  Refuses when
     the rule would lose records (`_check_current_interpreted`).
 
@@ -842,7 +845,7 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     inside a conda post-link hook."""
     from Isabelle_RPC_Host.theory_hash import is_persistent
     from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
-    from .semantics import record_constituent_hashes
+    from .semantics import record_constituent_hashes, record_is_declared
     from .theory_hash_registry import current_hashes, load_theory_generations
     generations = load_theory_generations()
     current = current_hashes(generations)
@@ -852,6 +855,8 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     def _withheld(key: bytes, val: bytes) -> 'str | None':
         if len(key) < 16:
             return "wip"                 # the 0xF0 global version counter
+        if record_is_declared(key, val):
+            return "declared"
         names = record_constituent_hashes(val) if is_xor_prefixed_key(key) else (key[:16],)
         if names is None:
             return None if is_persistent(key) else "wip"
@@ -880,9 +885,14 @@ def _check_current_interpreted(generations: 'dict[str, list[tuple[bytes, int]]]'
       - never begun: it has no theory-status record and no record names it, while the
         key of some record begins with an older hash of the same name.  An older hash
         that is one constituent among several does not count: a theory that is never
-        interpreted (`base_theories` in semantic_store.ML) may be one."""
+        interpreted (`base_theories` in semantic_store.ML) may be one.
+
+    A declared experience's record counts in neither scan (DECLARED_EXPERIENCE_PLAN.md
+    §5.5): a search writes it under whatever hash its process sees, so one of an old
+    generation would refuse falsely, and one written under a new hash before
+    `collect` would silence a refusal that is due."""
     from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
-    from .semantics import Semantic_DB, record_constituent_hashes
+    from .semantics import Semantic_DB, record_constituent_hashes, record_is_declared
     refused: 'list[str]' = []
     unseen: 'dict[bytes, str]' = {}
     for name, gens in generations.items():
@@ -890,11 +900,13 @@ def _check_current_interpreted(generations: 'dict[str, list[tuple[bytes, int]]]'
             if h in Semantic_DB:
                 if not Semantic_DB.is_thy_interpreted(h):
                     refused.append(name)
-            elif any(len(k) > 16 for old, _ in gens if old != h
-                     for k, _ in Semantic_DB.iter_items(prefix=old)):
+            elif any(len(k) > 16 and not record_is_declared(k, v) for old, _ in gens if old != h
+                     for k, v in Semantic_DB.iter_items(prefix=old)):
                 unseen[h] = name
     if unseen:
         for k, v in Semantic_DB._iter_entity_items():
+            if record_is_declared(k, v):
+                continue
             for h in ((record_constituent_hashes(v) or ())
                       if is_xor_prefixed_key(k) else (k[:16],)):
                 unseen.pop(h, None)
