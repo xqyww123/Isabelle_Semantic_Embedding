@@ -355,7 +355,11 @@ requirements:
     # cap would leave isabelle-minilang unsolvable next to auto-sledgehammer 0.2.0);
     # moved to 0.3.x with isabelle-rpc 0.6.0, which requires it, and for
     # Theory.resolve_theory (interpret_command.ML, semantic_store.ML), new in 0.3.0.
-    - isabelle-performant-ml >=0.3.0,<0.4.0
+    #
+    # >=0.3.1, not >=0.3.0: Tools/search_visibility_hooks.ML takes the search visibility
+    # hooks through @{optional_feature}, which performant-ml has from 0.3.1; against 0.3.0
+    # the session fails to load with "Undefined ML antiquotation".
+    - isabelle-performant-ml >=0.3.1,<0.4.0
     #
     # The other pyproject dependencies under their CONDA names.  THREE differ from PyPI,
     # and in each case the WRONG name resolves and installs green:
