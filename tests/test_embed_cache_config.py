@@ -242,7 +242,7 @@ def test_canonical_name_is_mapped_with_an_old_config_copy(reranker_env, tmp_path
 
 
 @pytest.mark.parametrize("url, field, extra", [
-    (FIREWORKS, "data", {"task": "the task", "return_documents": False}),
+    (FIREWORKS, "data", {"task": cfg.task_description("theorems"), "return_documents": False}),
     ("https://rerank.invalid/v1/", "results", {}),
 ])
 def test_reranker_request_and_answer(reranker_env, url, field, extra):
@@ -256,15 +256,14 @@ def test_reranker_request_and_answer(reranker_env, url, field, extra):
 
     answered(reranker_env, answer)
     provider = se.Reranker_Provider(url, "m", "key")
-    assert asyncio.run(provider.rerank("q", ["a", "b", "c"], 2, "the task")) == [2, 0]
+    assert asyncio.run(provider.rerank("q", ["a", "b", "c"], 2, "theorems")) == [2, 0]
     assert sent == [(url.rstrip("/") + "/rerank", "Bearer key",
                      {"model": "m", "query": "q", "documents": ["a", "b", "c"], "top_n": 2} | extra)]
 
 
 @pytest.mark.parametrize("k, n", [(1, 2), (5, 10), (15, 30), (50, 100), (99, 100), (100, 100), (150, 150)])
-def test_number_of_reranked_candidates(k, n):
-    from Isabelle_Semantic_Embedding.semantics import _rerank_candidates
-    assert _rerank_candidates(k) == n
+def test_number_of_reranked_candidates(reranker_env, k, n):
+    assert se.Reranker_Provider(FIREWORKS, "m").candidates(k) == n
 
 
 @pytest.mark.parametrize("status", [401, 404, 429])

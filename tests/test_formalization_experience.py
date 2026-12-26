@@ -255,17 +255,17 @@ def test_lookup_returns_the_experiences_of_the_hosts_category(world):
     assert found(experience_category="proof") == ["g", "p"]
 
 
-def test_the_rerankers_task_names_the_experiences(world, monkeypatch):
+def test_the_reranker_is_told_of_the_experiences(world, monkeypatch):
     p, g, f = store_both(world)
-    tasks = []
+    asked = []
 
-    class Rerank:
-        async def rerank(self, query, docs, k, task):
-            tasks.append(task)
+    class Rerank(SE.Reranker_Provider):
+        async def rerank(self, query, docs, k, kinds):
+            asked.append(kinds)
             return [1, 0]
 
     async def get_reranker(ctxt):
-        return Rerank()
+        return Rerank("", "")
 
     kinds = [EntityKind.EXPERIENCE, EntityKind.THEOREM]
 
@@ -279,8 +279,7 @@ def test_the_rerankers_task_names_the_experiences(world, monkeypatch):
     assert [name for name, _ in unranked] == ["g", "p"]
     monkeypatch.setattr(world.store, "_get_reranker", get_reranker)
     assert found() == unranked[::-1]            # the reranker's order, the same scores
-    [task] = tasks
-    assert task.endswith(" Isabelle/HOL experiences and theorems")
+    assert asked == ["experiences and theorems"]
 
 
 # --- §4.2 and §4.3: writing -------------------------------------------------------

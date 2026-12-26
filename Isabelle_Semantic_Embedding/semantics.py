@@ -23,16 +23,17 @@ from claude_agent_sdk import SdkMcpTool, tool
 from .semantic_embedding import (Vector_Store, Embedding_Provider, make_embedding_provider,
                                  resolve_embedding_driver_class,
                                  sanitize_model, unsanitize_model,
-                                 Reranker_Provider, same_service, key,
-                                 settings_file_path, _http_error_detail,
+                                 Reranker, Reranker_Provider, same_service, key,
+                                 settings_file_path,
                                  _embed_tracing_gated,
                                  invalidate_vectors, user_vector_store_envs,
                                  vector_store_names)
 from ._vecarith import library_path as _vector_library_path, encode_q15, top_k_q15_rows
 
+from .codex_reranker import Codex_Reranker
 from .base import ToolCall_ret, mk_ret as _mk_ret, logger_of as _logger_of
 from .hover import resolve_context_at
-from .embedding_config import _DEFAULT_KINDS_PHRASE, task_description
+from .embedding_config import _DEFAULT_KINDS_PHRASE
 from .document_text import document_text_of, entity_document_text
 
 
@@ -2061,11 +2062,6 @@ async def update_interpretations(connection: Connection,
         f"update them.")
 
 
-def _rerank_candidates(k: int) -> int:
-    """How many candidates the reranker is given when k results are asked for."""
-    return max(k, min(2 * k, 100))
-
-
 # Held while a search embeds the vectors it misses (Semantic_Vector_Store._auto_embed).
 # One for the host process, whose event loop serves every connection.
 _auto_embed_lock = asyncio.Lock()
@@ -2154,13 +2150,17 @@ class Semantic_Vector_Store(Vector_Store):
         # embedding in 段(2) is unaffected.
         self.enable_interpret_in_auto_embed: bool = True
 
-    async def _get_reranker(self, ctxt: Any = None) -> 'Reranker_Provider | None':
-        """The reranker configured at ``ctxt``, or None. Without a key of its own it
-        uses the embedding key, but only at the service that key is for."""
+    async def _get_reranker(self, ctxt: Any = None) -> 'Reranker | None':
+        """The reranker configured at ``ctxt``, or None, also while Codex pauses.
+        Without a key of its own a rerank endpoint uses the embedding key, but only at
+        the service that key is for."""
         config = await _resolve_reranker_config(self.connection, ctxt)
         if config is None:
             return None
         base_url, model = config
+        driver, _, codex_model = model.partition(".")
+        if driver == "Codex":
+            return None if Codex_Reranker.paused() else Codex_Reranker(codex_model)
         api_key = os.getenv("RERANKER_API_KEY", "").strip() or None
         if not api_key and same_service(base_url, self.emb_provider.base_url):
             api_key = self.emb_provider.api_key
@@ -2539,7 +2539,7 @@ class Semantic_Vector_Store(Vector_Store):
         # Save original query string for potential reranking (topk embeds it)
         query_str = query if isinstance(query, str) else None
         reranker = (await self._get_reranker(ctxt)) if query_str else None
-        fetch_k = _rerank_candidates(k) if reranker else k
+        fetch_k = reranker.candidates(k) if reranker else k
         # Stage-1: entity track (embedded with the {kinds} task) merged with the
         # experience track (embedded with the experience task). EXPERIENCE never
         # reaches entities_of (no per-kind callback), so `candidates` is entity-only.
@@ -2617,11 +2617,11 @@ class Semantic_Vector_Store(Vector_Store):
                              doc_text))
             if doc_entries:
                 try:
-                    # One request ranks both tracks, so the task names the
+                    # One request ranks both tracks, so the phrase names the
                     # experiences beside the kinds when there are any.
                     order = await reranker.rerank(
                         query_str, [e[2] for e in doc_entries], min(k, len(doc_entries)),
-                        task_description(render_kinds(kinds if exp_hit else entity_kinds)))
+                        render_kinds(kinds if exp_hit else entity_kinds))
                     # The reranker decides the order only; the score stays the similarity.
                     reranked: list[tuple[float, SemanticRecord]] = [
                         (top_scores[doc_entries[i][0]], doc_entries[i][1]) for i in order]
@@ -2638,13 +2638,13 @@ class Semantic_Vector_Store(Vector_Store):
                     # is silent by design -- results still come back, ranked by the
                     # embedding scores alone -- so without this the user sees only
                     # quietly worse retrieval and no reason for it.
-                    detail = _http_error_detail(e)
-                    msg = ("[Semantic_Embedding] Reranker failed, falling back to "
-                           "embedding scores: " + (detail or f"{type(e).__name__}: {e}")
-                           + (reranker._http_error_hint(e) if detail else ""))
-                    _logger_of(self.connection, "semantics").warning("%s", msg)
-                    if self.connection is not None:
-                        await self.connection.warning(msg)
+                    told = reranker.failure_message(e)
+                    if told is not None:
+                        msg = ("[Semantic_Embedding] Reranker failed, falling back to "
+                               "embedding scores: " + told)
+                        _logger_of(self.connection, "semantics").warning("%s", msg)
+                        if self.connection is not None:
+                            await self.connection.warning(msg)
         # Non-reranker path: merge embedded entities (real KNN score) with
         # no-embedding entities (provider default score by locality), then sort by
         # final score and take top-k ("全量按最终分重排"). Embedded entities keep their

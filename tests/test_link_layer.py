@@ -539,21 +539,21 @@ def test_rule_kind_key_goes_through_the_theorem_sibling(world):
 
 
 def test_reranker_reads_the_composed_document_text_and_decides_the_order_only(world, monkeypatch):
-    from Isabelle_Semantic_Embedding.embedding_config import task_description
     from Isabelle_Semantic_Embedding.document_text import document_text_of
+    from Isabelle_Semantic_Embedding.semantic_embedding import Reranker_Provider
     store, conn, provider, cache = world
     seen: list[str] = []
     asked: list[tuple] = []
 
-    class Rerank:
-        async def rerank(self, query, docs, k, task):
-            asked.append((len(docs), k, task))
+    class Rerank(Reranker_Provider):
+        async def rerank(self, query, docs, k, kinds):
+            asked.append((len(docs), k, kinds))
             seen.extend(docs)
             return list(range(len(docs)))[::-1][:k]
 
     async def get_reranker(ctxt):
         assert ctxt == "slot"
-        return Rerank()
+        return Rerank("", "")
 
     conn.new_request()
     unranked, _, _ = lookup(store)
@@ -568,11 +568,10 @@ def test_reranker_reads_the_composed_document_text_and_decides_the_order_only(wo
     assert all(score == similarity[rec.name] for score, rec in results)
     # the reranker reads the entities block with the rest of the composed document text
     assert any(d.startswith("lemma local.Max.insert:") and d.endswith(INSERT_BLOCK) for d in seen)
-    # twice the results asked for are reranked, under the embedding query's task sentence
+    # as many candidates as the reranker wants, and the kinds in the query's words
     results, _, _ = run(store.lookup(QUERY, 2, [EntityKind.THEOREM], ctxt="slot",
                                      interpret_in_auto_embed=False))
-    assert len(results) == 2 and asked[-1] == (4, 2, task_description("theorems"))
-    assert task_description("theorems").endswith("Isabelle/HOL theorems")
+    assert len(results) == 2 and asked[-1] == (4, 2, "theorems")
     # with places left, the entities without a vector follow the reranked ones
     results, _, total = run(store.lookup(QUERY, 20, [EntityKind.THEOREM], ctxt="slot",
                                          interpret_in_auto_embed=False))

@@ -22,7 +22,9 @@ interpretation layer's agent backend (Isabelle entity -> English).
 from __future__ import annotations
 
 import importlib
+import os
 import re
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
@@ -38,7 +40,7 @@ if TYPE_CHECKING:
 
 def agent_home() -> Path:
     """The user's directory for what the agent CLIs need besides the user's own
-    configuration: `cwd/` and Codex's home.  Not in the semantic DB directory,
+    configuration: `cwd/` and Codex's homes.  Not in the semantic DB directory,
     which the snapshot upload publishes whole."""
     return Path(platformdirs.user_state_dir("Isabelle_Semantic_Embedding", "Qiyuan")) / "agent_home"
 
@@ -50,6 +52,40 @@ def agent_cwd() -> Path:
     d = agent_home() / "cwd"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+_MSG_NO_CODEX_LOGIN = (
+    "Codex's login was not found at {path}. Run 'codex login'. If Codex keeps its "
+    "login in the system keyring (cli_auth_credentials_store), set that to \"file\" "
+    "first: Codex runs here in a home of its own, which is passed this file.")
+
+
+def codex_home(name: str, config: str | None = None) -> Path:
+    """A home of Codex for our sessions, `<agent home>/<name>`: Codex reads its config,
+    instructions and skills from its home, and finds only the user's login here, and
+    ``config`` as its `config.toml`.  Two versions of Codex must not share a home.
+    Raises FileNotFoundError, whose text is for the user, when there is no login.
+
+    The login is a link to the user's `auth.json`, so a re-login is seen.  Codex saves
+    auth.json through the link (strace): 0.144.4 with open(O_WRONLY|O_CREAT|O_TRUNC),
+    0.179.0 with a rename in the directory that the link points to.  So a save by
+    either side updates the one file.  Both files are re-made on every call,
+    atomically: no stale link survives, and processes starting at once are safe."""
+    user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    login = (user_home / "auth.json").absolute()
+    if not login.is_file():
+        raise FileNotFoundError(_MSG_NO_CODEX_LOGIN.format(path=login))
+    home = agent_home() / name
+    home.mkdir(parents=True, exist_ok=True)
+    suffix = uuid.uuid4().hex
+    link = home / f"auth.json.{suffix}"
+    link.symlink_to(login)
+    os.replace(link, home / "auth.json")
+    if config is not None:
+        written = home / f"config.toml.{suffix}"
+        written.write_text(config, encoding="utf-8")
+        os.replace(written, home / "config.toml")
+    return home
 
 
 #: The MCP server name, and hence the flat tool names the model sees

@@ -384,15 +384,15 @@ requirements:
     # Every driver builds a tool server with its create_sdk_mcp_server, which runs on mcp 2 from 0.2.140 on.
     - claude-agent-sdk >=0.2.140
     #
-    # The Codex interpretation backend is DELIBERATELY absent.  It is a pip extra
-    # (`Isabelle_Semantic_Embedding[codex]`) and stays one; a conda user who wants it
-    # installs `openai-codex` themselves.  Two facts worth not re-establishing:
-    # `openai-codex`, the Python SDK, exists ONLY on PyPI -- anaconda.org has no package
-    # of that name on any channel -- and conda-forge's `codex` is a DIFFERENT thing, the
-    # Rust CLI binary, which the SDK never uses because it resolves its binary from its
-    # own bundled copy and never consults PATH.  Depending on the latter would resolve,
-    # install green, and change nothing.
-    # The ClaudeCode backend is the default and needs none of this.
+    # Codex is DELIBERATELY absent.  It has two uses here, both optional, and each takes a
+    # different package:
+    # - The interpretation backend uses `openai-codex`, the Python SDK.  It is a pip extra
+    #   (`Isabelle_Semantic_Embedding[codex]`) and stays one: the SDK exists ONLY on PyPI --
+    #   anaconda.org has no package of that name on any channel.  It runs the binary that it
+    #   bundles and never consults PATH.  The ClaudeCode backend is the default and needs
+    #   none of this.
+    # - The reranker (RERANKER_MODEL=Codex.gpt-6-luna) uses the `codex` program on PATH,
+    #   which conda-forge has as `codex`.  A user who wants it installs it (README 5.6).
     - pyyaml
     - filelock
     - zstandard

@@ -162,24 +162,54 @@ EMBEDDING_CACHE_SIZE_GIB=6  # size cap of the embedding text cache, in GiB
 
 ### 5.6 Reranker
 
-A reranker is a second model, which reads the query together with each of the best results of the vector search and puts them in a better order. It is off by default, and naming a model turns it on. With the default embedding provider, two lines in `$(isabelle getenv -b ISABELLE_HOME_USER)/etc/settings` configure both models:
+A reranker is a second model, which reads the query together with each of the best results of the vector search and puts them in a better order. It is off by default, and naming a model turns it on. There are two kinds: a ChatGPT model reached through Codex, which costs nothing beyond a ChatGPT plan, and a rerank endpoint, which is paid per use. What they bring is measured in §7.3.
+
+#### Through Codex
+
+1. Install OpenAI's Codex, for example with `npm install -g @openai/codex` or `conda install -c conda-forge codex`. We tested version 0.179.0; an older one may not know the model.
+2. Run `codex login` and log in with your ChatGPT account.
+3. Add this line to `$(isabelle getenv -b ISABELLE_HOME_USER)/etc/settings`, then restart Isabelle:
+```
+RERANKER_MODEL=Codex.gpt-6-luna
+```
+`RERANKER_MODEL=Codex` means the same. Another model that your plan offers can be named in place of `gpt-6-luna`; only `gpt-6-luna` was measured.
+
+An Isabelle that is started from the desktop may not find a `codex` that your terminal finds, because your shell adds its directory (nvm, conda, `~/.local/bin`). Then add that directory (`dirname "$(command -v codex)"` prints it) in the same settings file:
+```
+PATH="$PATH:<directory of codex>"
+```
+
+What to know about it:
+
+- **Cost.** A search with 15 results takes about 2 s longer (3 to 5 s when it has to start the client) and about 10,500 input tokens, which count towards the usage limits of your ChatGPT plan. The client takes up to about 190 MB of memory (230 MB when installed with npm), and ends after 10 minutes without a search. On disk it keeps a log of about 45 KB a search; when it starts, it deletes what is older than 10 days.
+- **Privacy.** The text of the search and the statements and descriptions of the candidates go to OpenAI.
+- **Your Codex configuration is not used.** The client runs in a home of its own, which holds a link to your login. If Codex keeps the login in the system keyring, set `cli_auth_credentials_store = "file"` in your Codex configuration and log in again.
+- **Not for large batches.** At about 100 searches a minute the service refused connections for a while, and the searches that this hit took about 10 s; at 35 a minute it refused none. Nothing between the two was tried.
+- **Experimental.** Codex marks the interface that we use (`codex app-server`) as experimental, so a later version may change it.
+- **When it does not work**, for example because the usage limit is reached, a warning gives the cause. Searches then go on without the reranker, and it is tried again after 10 minutes. The same cause is not reported again until a search has been reranked.
+
+#### Through a rerank endpoint
+
+With the default embedding provider, two lines in the same settings file configure both models:
 ```
 EMBEDDING_API_KEY=...
 RERANKER_MODEL=Qwen/Qwen3-Reranker-8B
 ```
-Then restart Isabelle. All the settings:
+Then restart Isabelle.
+
+At Fireworks (0.20 dollars per million tokens, about 230 tokens a candidate), a search with 15 results costs about 0.0014 dollars more and takes about 0.5 s longer.
+
+Any endpoint with a Cohere-style `/rerank` works: Fireworks, Cohere, Jina, vLLM, llama.cpp, Infinity. A model whose name at the endpoint differs from its canonical name needs an entry in the embedding config file (§7.1); `Qwen/Qwen3-Reranker-8B` at Fireworks has one.
+
+#### All the settings
 
 | Environment variable | Isabelle option | Value |
 |---|---|---|
-| `RERANKER_MODEL` | `Semantic_Embedding.reranker_model` | the canonical name of the model; no reranking when neither is set |
-| `RERANKER_BASE_URL` | `Semantic_Embedding.reranker_base_url` | the endpoint, with its API version segment (default `https://api.fireworks.ai/inference/v1`) |
-| `RERANKER_API_KEY` | none | the API key of the endpoint |
+| `RERANKER_MODEL` | `Semantic_Embedding.reranker_model` | `Codex` or `Codex.<model>`, or the canonical name of an endpoint's model; no reranking when neither is set |
+| `RERANKER_BASE_URL` | `Semantic_Embedding.reranker_base_url` | the endpoint, with its API version segment (default `https://api.fireworks.ai/inference/v1`); not used with Codex |
+| `RERANKER_API_KEY` | none | the API key of the endpoint; not used with Codex |
 
 As for the embedding settings, the Isabelle options take precedence. When `RERANKER_API_KEY` is unset and both models are served by the same service (the same scheme, host and port in the two base URLs), `EMBEDDING_API_KEY` is used; it is never sent to another service.
-
-At Fireworks (0.20 dollars per million tokens, about 230 tokens a candidate), a search with 15 results costs about 0.0014 dollars more and takes about 0.5 s longer. What it brings is measured in §7.3.
-
-Any endpoint with a Cohere-style `/rerank` works: Fireworks, Cohere, Jina, vLLM, llama.cpp, Infinity. A model whose name at the endpoint differs from its canonical name needs an entry in the embedding config file (§7.1); `Qwen/Qwen3-Reranker-8B` at Fireworks has one.
 
 ## 6. The database
 
@@ -255,6 +285,21 @@ declare [[infra_constant del Foo.bar]]      (* del undoes any of the above *)
 
 ### 7.3 Reranker
 
-The reranker (§5.6) orders the best candidates of the vector search anew, all of a search in one request, from the same texts that were embedded. It decides the order only: the score of a result is always its similarity. For `k` results it is given `min(2k, 100)` candidates when `k < 100`, and `k` otherwise. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Its answers are not cached. When a request fails, a warning says so and the search keeps the order of the embeddings.
+The reranker (§5.6) orders the best candidates of the vector search anew, all of a search in one request, from the same texts that were embedded. It decides the order only: the score of a result is always its similarity. For `k` results a rerank endpoint is given `min(2k, 100)` candidates and Codex `min(4k, 100)`; from `k = 100` on, both are given `k`. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Codex is given an instruction of its own (`codex_reranker.py`), which names the kinds searched for and the number of results. The reranker's answers are not cached. When a request fails, the search keeps the order of the embeddings and a warning says so, with Codex only once for the same cause (§5.6).
 
-In our measurements with `Qwen/Qwen3-Reranker-8B` (261 judged searches of proof agents), the share of the right results that a search returns rises from 0.70 to 0.79 for 10 results (20 candidates), and from 0.76 to 0.83 for 15 results (30 candidates). Without the task sentence it rises to 0.75 and 0.80 only.
+We measured on 261 judged searches of proof agents, all of them for theorems, which share of the right results a search returns:
+
+| | searches | 10 results | 15 results |
+|---|---|---|---|
+| no reranker | 261 | 0.70 | 0.76 |
+| `Qwen/Qwen3-Reranker-8B`, twice as many candidates as results | 261 | 0.79 | 0.83 |
+| no reranker | 131 | 0.69 | 0.75 |
+| `Qwen/Qwen3-Reranker-8B`, 30 candidates | 131 | 0.80 | 0.82 |
+| `Codex.gpt-6-luna`, 60 candidates, their names and statements only | 131 | 0.83 | 0.86 |
+| no reranker | 130 | 0.71 | 0.76 |
+| `Qwen/Qwen3-Reranker-8B`, 30 candidates | 130 | 0.81 | 0.85 |
+| `Codex.gpt-6-luna`, 60 candidates | 130 | 0.85 | 0.87 |
+
+The rows with 131 and 130 searches are for the two parts of the 261. In them 15 results were asked for, and the column for 10 counts the first 10 of these. 20 of the 130 searches had served to choose Codex's instruction. Without the task sentence, Qwen reaches 0.75 and 0.80 only on the 261 searches.
+
+On 80 searches for constants, written for this measurement, Codex put the constant in question first in 86 % of the searches and among the first 10 in all; the order of the embeddings does so in 66 % and 98 %.

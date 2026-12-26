@@ -888,7 +888,29 @@ class Gemini_Embedding(Embedding_Provider):
 
 # --- Reranker Provider ---
 
-class Reranker_Provider(HTTP_Provider):
+class Reranker(ABC):
+    """What puts the best candidates of a vector search into a better order."""
+    # The candidates wanted for each result asked for, up to 100 candidates.
+    CANDIDATES_PER_RESULT: ClassVar[int]
+
+    def candidates(self, k: int) -> int:
+        """How many candidates the reranker wants for k results."""
+        return max(k, min(self.CANDIDATES_PER_RESULT * k, 100))
+
+    @abstractmethod
+    async def rerank(self, query: str, texts: list[str], k: int, kinds: str) -> list[int]:
+        """The indices of the k texts most relevant to query, best first.  The texts
+        come in the order of the embeddings; ``kinds`` says what they are, in the
+        words of ``render_kinds``."""
+        ...
+
+    @abstractmethod
+    def failure_message(self, e: Exception) -> str | None:
+        """What to tell the user about an exception of ``rerank``, or None: nothing."""
+        ...
+
+
+class Reranker_Provider(HTTP_Provider, Reranker):
     """A Cohere-style rerank endpoint.
 
     ``base_url`` includes the API version segment, as for OpenAI_Embedding_Provider;
@@ -897,6 +919,7 @@ class Reranker_Provider(HTTP_Provider):
     """
     SETTINGS: ClassVar[str] = "reranker"
     RETRIED: ClassVar[bool] = False
+    CANDIDATES_PER_RESULT: ClassVar[int] = 2
     API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("RERANKER_API_KEY",)
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None) -> None:
@@ -906,18 +929,16 @@ class Reranker_Provider(HTTP_Provider):
         self.model = cfg.api_model_name(self._domain, model)
         self.api_key = api_key
 
-    async def rerank(self, query: str, documents: list[str], top_n: int,
-                     task: str) -> list[int]:
-        """The indices of the top_n documents most relevant to query, best first.
-        ``task`` is the instruction to the model, sent where the endpoint takes one."""
+    async def rerank(self, query: str, texts: list[str], k: int, kinds: str) -> list[int]:
+        from . import embedding_config as cfg
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        body = {"model": self.model, "query": query, "documents": documents, "top_n": top_n}
+        body = {"model": self.model, "query": query, "documents": texts, "top_n": k}
         if self._domain == "api.fireworks.ai":
             # Not for other servers: vLLM, llama.cpp and Infinity ignore a field they do
             # not know, but Cohere and Jina do not document what they do with one.
-            body |= {"task": task, "return_documents": False}
+            body |= {"task": cfg.task_description(kinds), "return_documents": False}
         async with httpx.AsyncClient() as client:
             resp = await client.post(self.base_url.rstrip("/") + "/rerank", json=body,
                                      headers=headers, timeout=600)
@@ -926,8 +947,13 @@ class Reranker_Provider(HTTP_Provider):
         # Fireworks lists the scored documents under ``data``; Cohere, Jina, vLLM,
         # llama.cpp and Infinity list the same entries under ``results``.
         results = data["data"] if "data" in data else data["results"]
-        results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)[:top_n]
+        results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)[:k]
         return [r["index"] for r in results]
+
+    def failure_message(self, e: Exception) -> str | None:
+        detail = _http_error_detail(e)
+        return (detail + self._http_error_hint(e) if detail
+                else f"{type(e).__name__}: {e}")
 
 
 type key = bytes

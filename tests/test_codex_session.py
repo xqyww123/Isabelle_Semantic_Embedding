@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("openai_codex")
 
-from Isabelle_Semantic_Embedding.interpretation_driver import agent_cwd, agent_home
+from Isabelle_Semantic_Embedding.interpretation_driver import agent_cwd, agent_home, codex_home
 from Isabelle_Semantic_Embedding.interpretation_driver import codex
 from Isabelle_Semantic_Embedding.interpretation_driver.config import Pricing
 from Isabelle_Semantic_Embedding.semantic_interpretation import FatalAgentError
@@ -81,24 +81,30 @@ def test_the_driver_starts_codex_in_its_own_home_and_working_directory(user_logi
 
 
 def test_codex_s_home_holds_a_link_to_the_user_s_login(user_login):
-    home = codex.codex_home()
+    home = codex_home("codex")
     assert home == agent_home() / "codex"
     assert (home / "auth.json").is_symlink()
     assert (home / "auth.json").resolve() == user_login.resolve()
     assert sorted(p.name for p in home.iterdir()) == ["auth.json"]
+    # another home beside it, with a configuration
+    home = codex_home("other", "a = 1\n")
+    assert home == agent_home() / "other"
+    assert sorted(p.name for p in home.iterdir()) == ["auth.json", "config.toml"]
+    assert (home / "config.toml").read_text() == "a = 1\n"
 
 
 def test_the_link_is_re_made_at_every_start(user_login, tmp_path):
-    home = codex.codex_home()
+    home = codex_home("codex")
     (home / "auth.json").unlink()
     (home / "auth.json").symlink_to(tmp_path / "elsewhere.json")
-    codex.codex_home()
+    codex_home("codex")
     assert (home / "auth.json").resolve() == user_login.resolve()
 
 
 def test_a_missing_login_fails_before_anything_starts(user_login, started):
     user_login.unlink()
-    with pytest.raises(FatalAgentError):
+    with pytest.raises(FatalAgentError, match="Semantic interpretation failed: Codex's login was not "
+                                              f"found at {user_login}. Run 'codex login'."):
         asyncio.run(_driver().__aenter__())
     assert started == []
 

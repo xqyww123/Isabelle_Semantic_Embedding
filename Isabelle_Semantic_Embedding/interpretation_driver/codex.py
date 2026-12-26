@@ -22,9 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import uuid
-from pathlib import Path
 from typing import Any
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox, TransportClosedError
@@ -51,7 +48,7 @@ from . import (
     InterpretationDriver,
     accumulate_usage,
     agent_cwd,
-    agent_home,
+    codex_home,
     register_interpretation_driver,
 )
 from .config import MissingPricing, pricing_of
@@ -82,39 +79,17 @@ _MSG_INVALID_REQUEST = (
 _MSG_SESSION_BUDGET = (
     "Semantic interpretation failed: the Codex session budget was exhausted.")
 
-_MSG_NO_LOGIN = (
-    "Semantic interpretation failed: Codex's login was not found at {path}. Run "
-    "'codex login', then retry. If Codex keeps its login in the system keyring "
-    "(cli_auth_credentials_store), set that to \"file\" first: semantic "
-    "interpretation runs Codex in a home of its own and passes it this file.")
-
 
 # --- Codex's home --------------------------------------------------------------
-
-def codex_home() -> Path:
-    """Codex's home for our sessions, `<agent home>/codex`: Codex reads its config,
-    instructions and skills from its home, and finds only the user's login here.
-
-    The login is a link to the user's `auth.json`, so a re-login is seen; Codex
-    0.144.4 saves auth.json with open(O_WRONLY|O_CREAT|O_TRUNC) (strace), so a
-    save by either side updates the one file.  Re-made on every call, atomically:
-    no stale link survives, and processes starting at once are safe."""
-    user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    login = (user_home / "auth.json").absolute()
-    if not login.is_file():
-        raise FatalAgentError(_MSG_NO_LOGIN.format(path=login))
-    home = agent_home() / "codex"
-    home.mkdir(parents=True, exist_ok=True)
-    link = home / f"auth.json.{uuid.uuid4().hex}"
-    link.symlink_to(login)
-    os.replace(link, home / "auth.json")
-    return home
-
 
 def codex_config() -> CodexConfig:
     """How to start the app-server: in Codex's home for our sessions and the
     agent home's working directory."""
-    return CodexConfig(env={"CODEX_HOME": str(codex_home())}, cwd=str(agent_cwd()))
+    try:
+        home = codex_home("codex")
+    except FileNotFoundError as e:
+        raise FatalAgentError(f"Semantic interpretation failed: {e}") from e
+    return CodexConfig(env={"CODEX_HOME": str(home)}, cwd=str(agent_cwd()))
 
 
 # --- error classification ---------------------------------------------------
