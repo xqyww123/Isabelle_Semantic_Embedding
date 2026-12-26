@@ -262,18 +262,23 @@ def test_the_rerankers_task_names_the_experiences(world, monkeypatch):
     class Rerank:
         async def rerank(self, query, docs, k, task):
             tasks.append(task)
-            return SE.RerankResult([1, 0], [0.9, 0.8])
+            return [1, 0]
 
     async def get_reranker(ctxt):
         return Rerank()
 
-    monkeypatch.setattr(world.store, "_get_reranker", get_reranker)
     kinds = [EntityKind.EXPERIENCE, EntityKind.THEOREM]
-    results, _, _ = run(world.store.lookup("When g.", 10, kinds,
-                                           S.Semantic_Vector_Store.Restricted([]),
-                                           interpret_in_auto_embed=False,
-                                           ctxt="ctxt", experience_category="proof"))
-    assert [r.name for _, r in results] == ["p", "g"]            # the reranker's order
+
+    def found():
+        results, _, _ = run(world.store.lookup("When g.", 10, kinds,
+                                               S.Semantic_Vector_Store.Restricted([]),
+                                               interpret_in_auto_embed=False,
+                                               ctxt="ctxt", experience_category="proof"))
+        return [(r.name, score) for score, r in results]
+    unranked = found()
+    assert [name for name, _ in unranked] == ["g", "p"]
+    monkeypatch.setattr(world.store, "_get_reranker", get_reranker)
+    assert found() == unranked[::-1]            # the reranker's order, the same scores
     [task] = tasks
     assert task.endswith(" Isabelle/HOL experiences and theorems")
 

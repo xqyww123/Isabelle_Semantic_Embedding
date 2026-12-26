@@ -888,12 +888,6 @@ class Gemini_Embedding(Embedding_Provider):
 
 # --- Reranker Provider ---
 
-class RerankResult(NamedTuple):
-    """Reranker output: document indices and their relevance scores, sorted by relevance."""
-    indices: list[int]
-    scores: list[float]
-
-
 class Reranker_Provider(HTTP_Provider):
     """A Cohere-style rerank endpoint.
 
@@ -913,9 +907,9 @@ class Reranker_Provider(HTTP_Provider):
         self.api_key = api_key
 
     async def rerank(self, query: str, documents: list[str], top_n: int,
-                     task: str) -> RerankResult:
-        """The top_n documents most relevant to query, best first. ``task`` is the
-        instruction to the model, sent where the endpoint takes one."""
+                     task: str) -> list[int]:
+        """The indices of the top_n documents most relevant to query, best first.
+        ``task`` is the instruction to the model, sent where the endpoint takes one."""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -933,8 +927,7 @@ class Reranker_Provider(HTTP_Provider):
         # llama.cpp and Infinity list the same entries under ``results``.
         results = data["data"] if "data" in data else data["results"]
         results = sorted(results, key=lambda r: r["relevance_score"], reverse=True)[:top_n]
-        return RerankResult([r["index"] for r in results],
-                            [r["relevance_score"] for r in results])
+        return [r["index"] for r in results]
 
 
 type key = bytes

@@ -255,6 +255,6 @@ declare [[infra_constant del Foo.bar]]      (* del undoes any of the above *)
 
 ### 7.3 Reranker
 
-The reranker (§5.6) scores the best candidates of the vector search again, all of a search in one request, from the same texts that were embedded. For `k` results it is given `min(2k, 100)` candidates when `k < 100`, and `k` otherwise. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Scores are not cached. When a request fails, a warning says so and the search keeps the order of the embeddings.
+The reranker (§5.6) orders the best candidates of the vector search anew, all of a search in one request, from the same texts that were embedded. It decides the order only: the score of a result is always its similarity. For `k` results it is given `min(2k, 100)` candidates when `k < 100`, and `k` otherwise. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Its answers are not cached. When a request fails, a warning says so and the search keeps the order of the embeddings.
 
 In our measurements with `Qwen/Qwen3-Reranker-8B` (261 judged searches of proof agents), the share of the right results that a search returns rises from 0.70 to 0.79 for 10 results (20 candidates), and from 0.76 to 0.83 for 15 results (30 candidates). Without the task sentence it rises to 0.75 and 0.80 only.

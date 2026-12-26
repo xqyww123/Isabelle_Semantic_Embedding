@@ -2398,7 +2398,8 @@ class Semantic_Vector_Store(Vector_Store):
     ) -> tuple[list[tuple[float, 'SemanticRecord']], list[str], int]:
         """Search the k closest entities to query, filtered by kinds and domain.
         Returns (results, warnings, total) where results are (score, record)
-        pairs sorted by similarity, warnings include notices about undeclared
+        pairs, best first: the score is the similarity, the order is the
+        reranker's when there is one. Warnings include notices about undeclared
         free variables in term patterns, and total is the number of entities
         matching the filters (the full candidate pool before the top-k cut).
         Domain controls the search scope:
@@ -2569,7 +2570,7 @@ class Semantic_Vector_Store(Vector_Store):
         # hit_rate, applied uniformly (entities default hit_rate 1). Disabled when
         # the query has <= 1 term pattern (every survivor then has hit_rate 1, so
         # the boost is a uniform monotone shift that cannot reorder). ONLY Stage 1:
-        # the reranker's own scores are never touched. Merge-sort the two tracks by
+        # the reranker's order is never touched. Merge-sort the two tracks by
         # (boosted) score and keep fetch_k.
         if len(term_patterns) > 1:
             _BETA = 0.25
@@ -2607,7 +2608,7 @@ class Semantic_Vector_Store(Vector_Store):
             for uk, _score in top:
                 rec = listing.record(uk, candidate_names.get(uk))
                 if rec is not None:
-                    # The reranker scores the SAME canonical document that was embedded
+                    # The reranker reads the SAME canonical document that was embedded
                     # (document_text_of), per kind -- not a third, divergent text (D1).
                     doc_text = document_text_of(rec)
                     if doc_text:
@@ -2618,14 +2619,14 @@ class Semantic_Vector_Store(Vector_Store):
                 try:
                     # One request ranks both tracks, so the task names the
                     # experiences beside the kinds when there are any.
-                    rr = await reranker.rerank(
+                    order = await reranker.rerank(
                         query_str, [e[2] for e in doc_entries], min(k, len(doc_entries)),
                         task_description(render_kinds(kinds if exp_hit else entity_kinds)))
+                    # The reranker decides the order only; the score stays the similarity.
                     reranked: list[tuple[float, SemanticRecord]] = [
-                        (rr.scores[i], doc_entries[idx][1])
-                        for i, idx in enumerate(rr.indices)]
+                        (top_scores[doc_entries[i][0]], doc_entries[i][1]) for i in order]
                     # Fill the free places with candidates that had no reranking text
-                    reranked_keys = {doc_entries[idx][0] for idx in rr.indices}
+                    reranked_keys = {doc_entries[i][0] for i in order}
                     for uk, score in top:
                         if len(reranked) >= k:
                             break

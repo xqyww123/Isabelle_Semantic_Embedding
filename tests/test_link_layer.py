@@ -538,8 +538,7 @@ def test_rule_kind_key_goes_through_the_theorem_sibling(world):
     assert rec.interpretation.startswith("This entry is the template `antisym`")
 
 
-def test_reranker_scores_the_composed_document_text(world, monkeypatch):
-    from types import SimpleNamespace
+def test_reranker_reads_the_composed_document_text_and_decides_the_order_only(world, monkeypatch):
     from Isabelle_Semantic_Embedding.embedding_config import task_description
     from Isabelle_Semantic_Embedding.document_text import document_text_of
     store, conn, provider, cache = world
@@ -550,19 +549,23 @@ def test_reranker_scores_the_composed_document_text(world, monkeypatch):
         async def rerank(self, query, docs, k, task):
             asked.append((len(docs), k, task))
             seen.extend(docs)
-            order = sorted(range(len(docs)), key=lambda i: "local.antisym" not in docs[i])
-            return SimpleNamespace(indices=order[:k], scores=[1.0 - 0.1 * j for j in range(k)])
+            return list(range(len(docs)))[::-1][:k]
 
     async def get_reranker(ctxt):
         assert ctxt == "slot"
         return Rerank()
 
+    conn.new_request()
+    unranked, _, _ = lookup(store)
+    similarity = {rec.name: score for score, rec in unranked}
     monkeypatch.setattr(store, "_get_reranker", get_reranker)
     conn.new_request()
     results, _, _ = run(store.lookup(QUERY, 3, [EntityKind.THEOREM], ctxt="slot",
                                      interpret_in_auto_embed=False))
-    assert results[0][1].name == "local.antisym"
-    assert document_text_of(results[0][1]) in seen
+    # the reranker's order, each result with the score it has without a reranker
+    assert [document_text_of(rec) for _, rec in results] == seen[::-1][:3]
+    assert [rec.name for _, rec in results] != [rec.name for _, rec in unranked[:3]]
+    assert all(score == similarity[rec.name] for score, rec in results)
     # the reranker reads the entities block with the rest of the composed document text
     assert any(d.startswith("lemma local.Max.insert:") and d.endswith(INSERT_BLOCK) for d in seen)
     # twice the results asked for are reranked, under the embedding query's task sentence
@@ -575,6 +578,7 @@ def test_reranker_scores_the_composed_document_text(world, monkeypatch):
                                          interpret_in_auto_embed=False))
     assert len(results) == total == 7
     assert {rec.name for _, rec in results[-2:]} == {"local.bare", "local.prems"}
+    assert {rec.name: score for score, rec in results} == similarity
 
 
 def test_owner_function_is_a_direct_read_without_a_link(world):

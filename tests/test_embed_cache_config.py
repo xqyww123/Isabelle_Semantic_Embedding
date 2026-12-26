@@ -256,7 +256,7 @@ def test_reranker_request_and_answer(reranker_env, url, field, extra):
 
     answered(reranker_env, answer)
     provider = se.Reranker_Provider(url, "m", "key")
-    assert asyncio.run(provider.rerank("q", ["a", "b", "c"], 2, "the task")) == ([2, 0], [0.9, 0.2])
+    assert asyncio.run(provider.rerank("q", ["a", "b", "c"], 2, "the task")) == [2, 0]
     assert sent == [(url.rstrip("/") + "/rerank", "Bearer key",
                      {"model": "m", "query": "q", "documents": ["a", "b", "c"], "top_n": 2} | extra)]
 
