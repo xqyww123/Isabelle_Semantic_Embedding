@@ -3007,7 +3007,6 @@ async def _resolve_embedding_config(
     return driver, base_url, model, api_key
 
 
-
 _DEFAULT_RERANKER_BASE_URL = "https://api.fireworks.ai/inference/v1"
 
 

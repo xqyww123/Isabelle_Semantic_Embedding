@@ -281,8 +281,7 @@ class HTTP_Provider(ABC):
 class EmbeddingServiceFailed(RuntimeError):
     """The embedding service still failed after every retry.  A caller that can
     answer the failure as an outcome catches this class (put_experience,
-    write_experience); every other exception of an embedding call, a missing API
-    key included, escapes them."""
+    write_experience); every other exception of an embedding call escapes them."""
 
 
 class EmbedResult(NamedTuple):

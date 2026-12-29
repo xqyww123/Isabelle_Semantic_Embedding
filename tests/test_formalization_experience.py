@@ -65,7 +65,8 @@ class FakeConnection:
         self.declared: dict = {}
         self.experiences_asked: list = []     # the candidates of Context.experiences
         self.store = None
-        self.unconfigured = False         # semantic_vector_store as with no embedding service
+        self.unconfigured = False         # semantic_vector_store resolves the configuration
+        self.warnings: list[str] = []
         self.request_state = {}
 
     async def callback(self, name, arg):
@@ -97,7 +98,7 @@ class FakeConnection:
     async def semantic_vector_store(self, *, ctxt=None, warn=True):
         self.store_contexts.append(ctxt)
         if self.unconfigured:
-            raise S.EmbeddingNotConfigured("no embedding service is configured")
+            await S._resolve_embedding_config(self, ctxt=ctxt, warn=warn)
         return self.store
 
     def new_request(self):
@@ -110,7 +111,7 @@ class FakeConnection:
         pass
 
     async def warning(self, msg):
-        pass
+        self.warnings.append(msg)
 
 
 @pytest.fixture
@@ -455,18 +456,24 @@ def test_a_failure_in_put_experience_still_updates(world, monkeypatch):
     assert S.Semantic_DB[second.key].experience == "Second."
 
 
-def test_no_embedding_service_configured_is_its_own_class(monkeypatch):
+@pytest.fixture
+def no_embedding_service(monkeypatch):
+    """An environment that configures no embedding service."""
     for var in ("EMBEDDING_DRIVER", "EMBEDDING_BASE_URL", "EMBEDDING_MODEL",
                 *S.resolve_embedding_driver_class(S._DEFAULT_EMBEDDING_DRIVER).API_KEY_ENV_VARS):
         monkeypatch.delenv(var, raising=False)
+
+
+def test_no_embedding_service_configured_is_its_own_class(no_embedding_service):
     with pytest.raises(S.EmbeddingNotConfigured) as missing:
         run(S._resolve_embedding_config(None))
     assert isinstance(missing.value, RuntimeError)
 
 
-def test_with_no_embedding_service_a_write_is_stored_unembedded_and_unchecked(world):
-    """§4.4, the owner 2026-12-29: no error, no duplicate check, no embedding; a
-    later search with a configured service embeds the experience."""
+def test_with_no_embedding_service_a_write_is_stored_unembedded_and_unchecked(
+        world, no_embedding_service):
+    """§4.4, the owner 2026-12-29: no error, no warning, no duplicate check, no
+    embedding; a later search with a configured service embeds the experience."""
     write(world, "formalization", "card", "When.")             # what the check would show
     world.unconfigured = True
     world.calls.clear()
@@ -482,6 +489,7 @@ def test_with_no_embedding_service_a_write_is_stored_unembedded_and_unchecked(wo
     assert stored_names("formalization") == ["card", "card_lemmas"]
     proof, _, _ = write(world, "proof", "p", "When.")
     assert isinstance(proof, ES.Saved) and world.calls == ["Experience.constituents"]
+    assert world.warnings == []
     world.unconfigured = False
     results, _, _ = run(world.store.lookup("When.", 10, [EntityKind.EXPERIENCE],
                                            interpret_in_auto_embed=False, ctxt="ctxt",
