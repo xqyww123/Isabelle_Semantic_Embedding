@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 from Isabelle_RPC_Host.universal_key import EntityKind
 
-from .semantics import Semantic_DB, SemanticRecord, ExperienceCategory, experience_category_of
+from .semantics import (Semantic_DB, SemanticRecord, ExperienceCategory, experience_category_of,
+                        EmbeddingNotConfigured)
 from .semantic_embedding import EmbeddingServiceFailed, invalidate_vectors
 from .experience_index import Experience_Index
 from .document_text import document_text_of
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from .semantics import Semantic_Vector_Store
 
 
-async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
+async def put_experience(store: 'Semantic_Vector_Store | None', key: 'universal_key',
                          rec: 'SemanticRecord') -> None:
     """Create or overwrite the experience ``rec`` under ``key``.
 
@@ -70,6 +71,8 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
     The embedding service failing after its retries (``EmbeddingServiceFailed``)
     is absorbed: the record and the index are written, and the next search embeds
     the experience (``_auto_embed``).  Every other exception of the embed escapes.
+    With no ``store`` (no embedding service is configured) the embed is skipped
+    the same way.
 
     Overwriting a record under ``key`` keeps its ``migrated_from``: the key is
     computed from the content, so it is the same experience, and cutting the
@@ -91,6 +94,8 @@ async def put_experience(store: 'Semantic_Vector_Store', key: 'universal_key',
         rec = rec._replace(migrated_from=old.migrated_from)
     Semantic_DB[key] = rec
     Experience_Index.add(key, [h for _, h in (rec.theory_constituents or [])])
+    if store is None:
+        return
     try:
         await store.embed_records([(key, rec)], force=True)
     except EmbeddingServiceFailed:
@@ -318,8 +323,11 @@ async def write_experience(connection: 'Connection', ctxt: Any,
        those declared in ``ctxt`` included: an overlap refuses the write and
        becomes the pending refusal, whose ``shown`` holds no declared one; else
        Saved.
-    Storing clears the pending refusal.  Every expected outcome is data; the
-    only exception caught is the embedding service's failing after its retries."""
+    Storing clears the pending refusal.  With no embedding service configured
+    the write has no store: rule 3 skips the duplicate check, which needs the
+    embedding, and the experience is stored unembedded (§4.4).  Every expected
+    outcome is data; the only exceptions caught are the embedding service's
+    failing after its retries and its not being configured."""
     fields = {"name": name, "when_to_use": when_to_use, "experience": experience}
     for field, text in fields.items():
         if not text.strip():
@@ -339,7 +347,10 @@ async def write_experience(connection: 'Connection', ctxt: Any,
     # Built once: every later text is document_text_of of this record.
     rec = experience_record(category, constituents, name, when_to_use, experience,
                             patterns or [])
-    store = await connection.semantic_vector_store(ctxt=ctxt)
+    try:
+        store = await connection.semantic_vector_store(ctxt=ctxt, warn=False)
+    except EmbeddingNotConfigured:
+        store = None
 
     candidates = ([created[name]] if name in created else []) + sorted(
         pending.shown.get(name, ()) if pending is not None else ())
@@ -356,7 +367,8 @@ async def write_experience(connection: 'Connection', ctxt: Any,
         created[name] = key
         return Saved(key), None
     try:                                                      # rule 3
-        overlap = await _overlap(connection, store, ctxt, category, key, rec)
+        overlap = (await _overlap(connection, store, ctxt, category, key, rec)
+                   if store is not None else [])
     except EmbeddingServiceFailed:
         return Embedding_Failed(), pending
     if overlap:

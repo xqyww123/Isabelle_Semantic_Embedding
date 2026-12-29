@@ -2949,6 +2949,13 @@ def _missing_api_key_message() -> str:
         "embedding_provider.md")
 
 
+class EmbeddingNotConfigured(RuntimeError):
+    """No embedding service is configured: driver, base URL and model at their
+    defaults and no API key (``_resolve_embedding_config``).  A RuntimeError, so a
+    caller that does not tell it apart is unchanged; a write of an experience is
+    stored without its embedding then (FORMALIZATION_EXPERIENCE_PLAN.md §4.4)."""
+
+
 async def _resolve_embedding_config(
         connection: Connection | None, *, ctxt: Any = None,
         warn: bool = True) -> tuple[str, str, str, str | None]:
@@ -2996,8 +3003,9 @@ async def _resolve_embedding_config(
         # warning arrives readable. One of the two always gets through.
         if warn and connection is not None:
             await connection.warning(msg)
-        raise RuntimeError(msg)
+        raise EmbeddingNotConfigured(msg)
     return driver, base_url, model, api_key
+
 
 
 _DEFAULT_RERANKER_BASE_URL = "https://api.fireworks.ai/inference/v1"
