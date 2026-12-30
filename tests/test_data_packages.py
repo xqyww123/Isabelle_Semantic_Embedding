@@ -176,6 +176,69 @@ def test_a_record_from_outside_the_two_trees_stops_the_export(build_store, tmp_p
         exported(tmp_path)
 
 
+def outside(cache, name: str, theories: 'list[bytes]',  # noqa: F811
+            kind: EntityKind = EntityKind.THEOREM) -> bytes:
+    """Write a theorem of a private file, with its vector; its key."""
+    key = xor_theory_prefix(theories) + bytes([int(kind)]) + name.encode().ljust(15, b"\0")
+    r = rec(name, "/home/me/Private.thy", theories, kind)
+    write_user({key: S.Semantic_DB._encode(r)})
+    write_vectors(cache, {key: stored(document_text_of(r))})
+    return key
+
+
+def test_a_theorem_from_outside_the_two_trees_stays_behind(build_store, tmp_path, capsys):
+    """ai-artifacts/EXPORT_OUTSIDE_THEOREMS_PLAN.md §3: its key names HOL.List only."""
+    keys = {outside(build_store, "Private.t", [LIST]),
+            outside(build_store, "Private.t", [LIST], EntityKind.INTRODUCTION_RULE),
+            outside(build_store, "Private.old", [LIST, GONE_0])}
+    data, afp = exported(tmp_path)
+    for store in (data / "semantics.lmdb", data / STORE, afp / STORE):
+        assert not keys & set(contents(store))
+    assert {k for k in contents(data / "semantics.lmdb") if len(k) > 16} == OF_DATA | OF_AFP
+    out = capsys.readouterr().out
+    assert ("left out 1 theorem declared outside the distribution and the AFP: Private.t\n"
+            in out)
+    assert "left out 7 superseded keys" in out and "Private.old" not in out
+
+
+def test_the_log_names_every_theorem_left_out(build_store, tmp_path, capsys):
+    outside(build_store, "Private.b", [LIST])
+    outside(build_store, "Private.a", [AFP])
+    exported(tmp_path)
+    assert ("left out 2 theorems declared outside the distribution and the AFP: "
+            "Private.a, Private.b\n") in capsys.readouterr().out
+
+
+def test_an_outside_theorem_beside_an_outside_constant(build_store, tmp_path, capsys):
+    """The stop counts the constant's file only, since `remove` works for it."""
+    outside(build_store, "Private.t", [LIST])
+    write_user({const(LIST, "p"): S.Semantic_DB._encode(rec("P.p", "/home/me/Other.thy"))})
+    with pytest.raises(SS.SnapshotError, match="1 file outside .*: /home/me/Other.thy. Remove"):
+        exported(tmp_path)
+    assert "Private.t" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("by, line", [
+    ({C_LIST: "Mine.A"}, "1 interpretation was declared in theory Mine.A\n"),
+    ({C_LIST: "Mine.A", T_LIST: "Mine.A"}, "2 interpretations were declared in theory Mine.A\n"),
+    ({C_LIST: "Mine.B", T_LIST: "Mine.A", C_AFP: "Mine.B"},
+     "3 interpretations were declared in 2 theories: Mine.A, Mine.B\n"),
+    ({}, None),
+])
+def test_the_log_names_the_theories_that_declared_a_shipped_text(
+        build_store, tmp_path, capsys, by, line):
+    write_user({k: S.Semantic_DB._encode(RECORDS[k]._replace(
+        declaring_theory=theory, replaced_interpretation=("The library's own text.", None)))
+        for k, theory in by.items()})
+    data, _ = exported(tmp_path)
+    out = capsys.readouterr().out
+    assert (line in out) if line else ("declared in" not in out)
+    shipped = contents(data / "semantics.lmdb")
+    for k, theory in by.items():        # the shown text and whose it is, not the replaced one
+        rec_ = S.Semantic_DB._decode(shipped[k])
+        assert rec_ == RECORDS[k]._replace(declaring_theory=theory)
+
+
 # --- §3.1: the refusal --------------------------------------------------------------
 
 def refusal() -> str:

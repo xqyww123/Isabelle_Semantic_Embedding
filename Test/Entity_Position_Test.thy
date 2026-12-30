@@ -176,17 +176,20 @@ let
   val refl_pos = Name_Space.the_entry_pos fact_space \<^unchecked_name>\<open>HOL.refl\<close>
   val (r1, rep1) = one_position refl_pos
   val _ = writeln ("T1 - HOL.refl -> " ^ @{make_string} r1 ^ " (" ^ string_of_report rep1 ^ ")")
-  (* HOL.thy:220 is `  refl: "t = (t::'a)" and`, so `refl` starts at byte 3. *)
-  val _ = @{assert} (r1 = SOME ("~~/src/HOL/HOL.thy", 220, 3))
+  (* The line `  refl: "t = (t::'a)" and` is looked up on disk (a patched HOL.thy may have
+     more lines above it); `refl` starts at byte 3. *)
+  val refl_line =
+    find_index (String.isPrefix "  refl: ") (split_lines (File.read hol_thy)) + 1
+  val _ = @{assert} (r1 = SOME ("~~/src/HOL/HOL.thy", refl_line, 3))
   val _ = @{assert} (clean_report rep1)
   (* and the same column, verified against the bytes on disk rather than a constant *)
-  val _ = @{assert} (String.isPrefix "refl:" (at_column hol_thy (220, 3)))
+  val _ = @{assert} (String.isPrefix "refl:" (at_column hol_thy (refl_line, 3)))
   val _ = writeln "T1: OK"
 
   (* ---- T1': the absolute spelling of the very same file folds identically ---- *)
   val abs_hol = File.standard_path hol_thy
   val _ = @{assert} (String.isPrefix "/" abs_hol)
-  val (r1', rep1') = one_position (mk_pos abs_hol 220 (the (Position.offset_of refl_pos)))
+  val (r1', rep1') = one_position (mk_pos abs_hol refl_line (the (Position.offset_of refl_pos)))
   val _ = @{assert} (r1' = r1)
   val _ = @{assert} (clean_report rep1')
   val _ = writeln "T1': OK - absolute and symbolic spellings agree byte for byte"
@@ -365,7 +368,7 @@ let
      EARLIER lemma's line.  Since the names make alphabetical order the reverse of
      source order, this discriminates: a degraded tie-break would keep
      Pos_Test_Dup_A_Later instead. *)
-  val dup_entries = entries |> map_filter (fn (_, nm, _, epos, _, _, _, _, _, _, _) =>
+  val dup_entries = entries |> map_filter (fn (_, nm, _, epos, _, _, _, _, _, _, _, _) =>
         if String.isPrefix \<^unchecked_name>\<open>Entity_Position_Test.Pos_Test_Dup_\<close> nm
         then SOME (nm, epos) else NONE)
   val _ = writeln ("T9 - surviving duplicate entries: " ^ @{make_string} dup_entries)

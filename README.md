@@ -162,7 +162,7 @@ EMBEDDING_CACHE_SIZE_GIB=6  # size cap of the embedding text cache, in GiB
 
 ### 5.6 Reranker
 
-A reranker is a second model, which reads the query together with each of the best results of the vector search and puts them in a better order. It is off by default, and naming a model turns it on. There are two kinds: a ChatGPT model reached through Codex, which costs nothing beyond a ChatGPT plan, and a rerank endpoint, which is paid per use. What they bring is measured in §7.3.
+A reranker is a second model, which reads the query together with each of the best results of the vector search and puts them in a better order. It is off by default, and naming a model turns it on. There are two kinds: a ChatGPT model reached through Codex, which costs nothing beyond a ChatGPT plan, and a rerank endpoint, which is paid per use. What they bring is measured in §7.4.
 
 #### Through Codex
 
@@ -283,7 +283,52 @@ declare [[infra_constant del Foo.bar]]      (* del undoes any of the above *)
 
 `infra_constant` = `uninterpreted_constant` plus the cascade to theorems mentioning the constant. Use `uninterpreted_constant` for a constant that has nothing to interpret but appears in ordinary theorems (a numeral-like encoding, say). A constant has one verdict: a later declaration replaces an earlier one, and `del` on either attribute clears it.
 
-### 7.3 Reranker
+### 7.3 Writing an interpretation yourself
+
+Interpretations are written by an LLM. To give an entity a text of your own instead, declare it with one of six attributes:
+
+```isabelle
+definition foo :: "nat ⇒ nat" where "foo n = n + 1"
+declare [[constant_semantics foo ‹The successor of a natural number.›]]
+
+lemma foo_mono [theorem_semantics ‹The successor function is monotone.›]: "mono foo"
+  by (simp add: foo_def mono_def)
+declare some_lemma [theorem_semantics ‹…›]                   (* a lemma stated before *)
+lemmas my_conjI = conjI [theorem_semantics ‹…›]              (* a theorem of another theory *)
+
+declare [[type_semantics t ‹…›]]
+declare [[class_semantics C ‹…›]]
+declare [[locale_semantics L ‹…›]]
+declare [[named_theorems_semantics my_simps ‹…›]]
+```
+
+The next interpretation of the theory (by `run_semantic_interpretation`, `collect`, or a search that interprets it) stores the text; the LLM is not asked for it, and later runs do not replace it while the declaration stands.
+
+Where to write it:
+
+- Write the declaration right after the lemma or the definition: a `by aoa` between the two asks the LLM for the entity. Declare an item once in a theory, and change its text by editing that declaration.
+- Write it last in a list of attributes, since an attribute before it, such as `symmetric`, changes the theorem. Inside the argument of `concept_export` it does nothing.
+- In the block of a locale or a class it goes to that lemma or constant of the locale or class, and never to what an interpretation produces from it. In a class it goes to the class-level entity (`C_class.d`); the locale form (`C.d`) takes a text only when you name it.
+- In the block of a locale or class that extends another one, a declaration for an inherited lemma does nothing.
+- In a proof and on an assumption it does nothing. In the header of a locale or class, and in the block of a locale of another theory, it is refused.
+- An entity or a theorem excluded from retrieval (§7.2) has no interpretation, so a text for it does nothing.
+- For a proof method there is no such attribute: its text is what Isa-Mini's `AoA_tactics` gives it.
+
+Entities of other theories:
+
+- A constant, type, class, locale or collection of another theory, a library's included, takes a text from any theory. The text holds on your whole machine and is shown in place of the one that the entity's own theory gives. Of several such texts the one written last is shown, an importing theory's after an imported one's. The entities that use the entity are not interpreted again.
+- A theorem takes a text only in a theory that states it; `lemmas my_conjI = conjI [theorem_semantics ‹…›]` states it. The text belongs to the statement, wherever it is stated, a library included: it holds on your whole machine, and the later theory wins.
+- When a theory declares a text for an entity of its own, the entities that use that entity are interpreted again only when the text changes.
+- Two theories that you are editing and that have the same long name (two `Draft.Test`, say) count as one theory: each takes away what the other declared for entities of other theories.
+
+Taking a text back:
+
+- Delete the declaration. The text goes when the whole theory is next read, by a run in a theory that imports it or by `collect`, and not at the next `by aoa` inside the theory.
+- An entity of another theory then shows its own theory's text again, or that of the prebuilt database. A text that a third theory still declares comes back when that theory is next interpreted.
+- A theorem's statement goes back to the LLM, even where another theory still declares a text for it.
+- To delete or change a lemma that has a text, first delete the declaration and let the theory be interpreted; otherwise the text stays with the old statement.
+
+### 7.4 Reranker
 
 The reranker (§5.6) orders the best candidates of the vector search anew, all of a search in one request, from the same texts that were embedded. It decides the order only: the score of a result is always its similarity. For `k` results a rerank endpoint is given `min(2k, 100)` candidates and Codex `min(4k, 100)`; from `k = 100` on, both are given `k`. At Fireworks the request also carries the task sentence of the embedding query (`task_description`, §7.1); the other servers have no common field for it. Codex is given an instruction of its own (`codex_reranker.py`), which names the kinds searched for and the number of results. The reranker's answers are not cached. When a request fails, the search keeps the order of the embeddings and a warning says so, with Codex only once for the same cause (§5.6).
 

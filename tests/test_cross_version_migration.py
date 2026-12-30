@@ -129,21 +129,21 @@ def test_handles_are_not_reused(cache):  # noqa: F811
 
 
 def _wire(handle) -> list:
-    return ["/x/A.thy", "Tst.A", b"\x24" * 16, "", handle, []]
+    return ["/x/A.thy", "Tst.A", b"\x24" * 16, "", handle, [], True, []]
 
 
 def test_payload_handle(cache):  # noqa: F811
-    assert SI._payload_of_wire(_wire(None))[4] is None   # switch off, or a WIP theory
+    assert SI._payload_of_wire(_wire(None))["migration"] is None   # switch off, or a WIP theory
     conn = _Connection()
     handle = asyncio.run(M._begin_migration([False, PAIRS], conn))  # type: ignore[arg-type]
-    assert SI._payload_of_wire(_wire(handle))[4] is M.migration_context(handle)
+    assert SI._payload_of_wire(_wire(handle))["migration"] is M.migration_context(handle)
     conn.close()
     with pytest.raises(RuntimeError, match="has closed"):
         SI._payload_of_wire(_wire(handle))
 
 
 def test_payload_from_an_older_ml_half_is_refused():
-    with pytest.raises(RuntimeError, match="expected 6"):
+    with pytest.raises(RuntimeError, match="expected 8"):
         SI._payload_of_wire(_wire(None)[:4] + [[]])
 
 
@@ -368,6 +368,31 @@ def test_namespace_copy_fields(cache):  # noqa: F811
             c.version, c.baseline_interpretation, c.migrated_from) == (
         CONST, "Tst.c", "nat", "meaning", DG, [C1, K], 5, "base", C0)
     assert c.interpreted_at == 5                    # eff* over the store and the batch
+
+
+@pytest.mark.parametrize("declared, sent", [("d", False), ("d2", True), (None, True)])
+def test_the_copy_of_a_declared_text(cache, declared, sent):  # noqa: F811
+    """ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §6: the copy names the declaring theory,
+    so the scan finds a changed or removed declaration in it."""
+    _world({C0: trec(CONST, "Tst.c", deps=[C0], version=5, ia=5, interp="d", baseline="d")
+            ._replace(declaring_theory="Tst.T")})
+    e = ent(CONST, "Tst.c", C1, deps=[C1])._replace(declared_interpretation=declared)
+    _, rec_cache, ctx = _migrate([e])
+    c = _stored(C1)
+    assert c is not None and rec_cache[C1] == c and c.declaring_theory == "Tst.T"
+    assert dry_scan(T1, [e], ctx) == sent
+
+
+@pytest.mark.parametrize("baseline", ["base", None])
+def test_the_copy_keeps_the_text_another_theory_s_declaration_replaced(cache, baseline):  # noqa: F811
+    _world({C0: trec(CONST, "Tst.c", deps=[C0], version=5, ia=5, interp="d", baseline=baseline)
+            ._replace(declaring_theory="Tst.D", replaced_interpretation=("own", None))})
+    _migrate([ent(CONST, "Tst.c", C1, deps=[C1])])
+    c = _stored(C1)
+    assert c is not None
+    assert (c.interpretation, c.declaring_theory, c.replaced_interpretation) == (
+        "d", "Tst.D", ("own", None))
+    assert c.baseline_interpretation == (baseline or "own")     # the entity's own text
 
 
 def test_predecessor_must_be_live_and_digested(cache):  # noqa: F811

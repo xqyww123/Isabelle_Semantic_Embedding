@@ -22,6 +22,9 @@ session Semantic_Embedding_Test = Semantic_Embedding +
     Saturation_Framework
   theories
     Infra_Decl_Test
+    Declared_Interpretation_Test
+    Declared_Interpretation_Import_Test
+    Declared_Interpretation_Third_Test
     Infra_Released_Test
     SSymb_Infra_Test
     Interpretation_Driver_Config_Test

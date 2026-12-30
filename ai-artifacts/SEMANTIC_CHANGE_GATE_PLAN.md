@@ -106,7 +106,7 @@ cone; the interpretation lock (§8) serialises runs per database.
 | # | decision |
 |---|---|
 | D1 | Gate at every hop; closure rule eff\* (verified) |
-| D2 | **UNCHANGED requires an explicit "same" verdict from the judge, with prefilter similarity ≥ 0.90 when the similarity can be computed; every other outcome is CHANGED.**  If the embedding service is not configured or does not respond, the prefilter is skipped and the judge decides alone.  A few needless propagations are acceptable; a missed change is the outcome to avoid |
+| D2 | **UNCHANGED requires an explicit "same" verdict from the judge, with prefilter similarity ≥ 0.90 when the similarity can be computed; every other outcome is CHANGED.**  If the embedding service is not configured or does not respond, the prefilter is skipped and the judge decides alone.  A few needless propagations are acceptable; a missed change is the outcome to avoid.  One exception (DECLARED_INTERPRETATION_PLAN.md §1 item 12): a text byte-identical to the stored interpretation or to the baseline is UNCHANGED without prefilter or judge (§3 row 6) |
 | D3 | The judge uses the interpretation driver's own driver and model at the driver's own reasoning effort (ClaudeCode/DeepSeek `effort="high"`; Codex `CodexDriver.EFFORT = "high"`, pinned since Codex runs in a home of its own, AGENT_SESSION_ENVIRONMENT_PLAN.md §3.6), with exactly one tool, `verdict`.  Measured cost of one fresh session judging one pair (2026-09-08, three runs each): Claude Code 8–10 s, ≈ $0.13 API-equivalent (55k cached tokens are the CLI's fixed context); Codex gpt-5.6-sol 13–20 s, ≈ $0.06 |
 | D4 | The baseline interpretation is stored as text in the Record |
 | D5 | The prefilter embedding model follows `Semantic_Embedding.embedding_model` |
@@ -138,10 +138,15 @@ exclusive:
 not gated (first write)  if R is absent or R.semantic_digest is None   (no record before this run, or a never-digested one)
                          -> version := ε (counter value at write, parent §4.4), baseline := new
 CHANGED                  if R.baseline_interpretation is None        (record predates this plan)
+UNCHANGED                if new is R.interpretation or R.baseline_interpretation, byte for byte   (row 6)
 CHANGED                  if the similarity could be computed and is < 0.90
 UNCHANGED                if the judge says "same"
 CHANGED                  otherwise: "different", no verdict for this entry, judge session failed
 ```
+
+The rows are numbered 1, 2, 6, 3, 4, 5: row 6 came later
+(DECLARED_INTERPRETATION_PLAN.md §5.5) and the logged row numbers stay as they
+were.  The stored text was judged against the baseline before, or is it.
 
 A record with a digest but no baseline is forced CHANGED without prefilter or
 judge (one-time cost per legacy record; never seed the baseline from the
@@ -154,7 +159,7 @@ interpretation text and the wire fields together with the gate fields (D14);
 |---|---|---|---|---|---|
 | tracked, first write | no | answer arrives | ε | new | eff\*(E) |
 | tracked, CHANGED | rows 2–5 | verdict known | `counter_next` | new | eff\*(E) |
-| tracked, UNCHANGED | yes | verdict known | unchanged | unchanged | eff\*(E) |
+| tracked, UNCHANGED | yes, but not in row 6 | verdict known | unchanged | unchanged | eff\*(E) |
 | theorem-alike (WIP: `semantic_digest` None, deps present) | no | answer arrives | stored, else ε | None | eff\*(E) |
 | WIP collection / method (`semantic_digest` None, no deps; semantic_store.ML:1798-1800, :711-712) | no | answer arrives | None | None | None (all gate fields None) |
 | persistent theory | no | answer arrives | None | None | None (all gate fields None) |
@@ -253,12 +258,15 @@ finite, and no gate run ever re-interprets an entity.
 
 **Dry run (D7).**  `interpret_file(dry_run=True)` returns the seed set's size
 after the statement refresh of the not-enrolled entries (its only write: an
-`expr` and a vector tombstone, no gate field, no mint, no counter put); ML
-`dry_run`, `interpret_file_dry_run_cmd`, `pack_arg` unchanged (one `int`).  The number is the sum of the
+`expr` and a vector tombstone, no gate field, no mint, no counter put).
+Beside it stands a second number, the texts for other theories' entities still
+to be written or taken away (DECLARED_INTERPRETATION_PLAN.md §5.7); what
+follows is about the first, and D7 stands.  The number is the sum of the
 theories' seed sets against the store as it stands before the run.  Per
 theory, against the store state the dry run read, every counted seed is
-sent (dependents are not counted: whether a change propagates is decided
-by the gate after re-interpretation, which a dry run never runs).  Summed over a cone it is
+sent but those the run answers itself (ibid. §5.4, §5.6; dependents are not
+counted: whether a change propagates is decided by the gate after
+re-interpretation, which a dry run never runs).  Summed over a cone it is
 **neither bound** (step-8 review, 2026-09-12): the live run can send more (a
 CHANGED verdict or the closing scan enrols more entries) or fewer -- `schedule_dag` scans a
 descendant theory only after its ancestors' writes, and an ancestor's
@@ -619,9 +627,9 @@ assert.
   two puts: `put_interpretation(key, *, kind, name, expr, interpretation,
   locale_provenance, theory_constituents, position, from_collection,
   semantic_digest, deps, version, interpreted_at, baseline_interpretation)`
-  — the whole record, **invalidates vectors first** (the text changes),
-  creates the record when absent and resurrects a tombstoned key; the one
-  write of §5.4 step 5 — and `update_gate_fields(key, *, semantic_digest,
+  — the whole record, **invalidates the vectors before the transaction
+  commits** where the embedded document changes, creates the record when
+  absent and resurrects a tombstoned key; the one write of §5.4 step 5 — and `update_gate_fields(key, *, semantic_digest,
   deps, version, interpreted_at, baseline_interpretation)` — gate fields
   only, no vector invalidation, the snapshot raise of §5.3.1.  The gate-field
   names are asserted disjoint from `_EMBEDDED_DOC_FIELDS`; the body is
@@ -913,11 +921,12 @@ queue loop and the per-entity gate:
    `[Semantic_Embedding] <theory>: <A> entities interpreted; cost $<x>.`
 8. Isar command confirmation (re-approved 2026-09-12 with "About": the
    dry-run count is neither bound over a cone, §5.2; n = 1 reads
-   `1 entity … is`):
-   `[Semantic_Embedding] About <n> entities in the following theories are new or outdated:` / `<theory list>` / `The run interprets these and, where a meaning changed, their dependents.` / `This calls the LLM: it may take a long time and cost money.` / `Afterwards, missing vector embeddings are computed as well (embedding API; far cheaper).`
+   `1 entity … is`; the LLM sentence here and in #9 re-approved 2026-12-29,
+   DECLARED_INTERPRETATION_PLAN.md §11 item 1):
+   `[Semantic_Embedding] About <n> entities in the following theories are new or outdated:` / `<theory list>` / `The run interprets these and, where a meaning changed, their dependents.` / `This may call the LLM, which can take a long time and cost money.` / `Afterwards, missing vector embeddings are computed as well (embedding API; far cheaper).`
 9. AoA startup dialog (re-approved 2026-09-12; the existing NOTE paragraph
    sits between the two parts):
-   `[Semantic_Embedding] About <n> entities in the following theories are new or outdated: <theory list>` … `The run interprets these and, where a meaning changed, their dependents.` / `This calls the LLM: it may take a long time and cost money. Proceed?`
+   `[Semantic_Embedding] About <n> entities in the following theories are new or outdated: <theory list>` … `The run interprets these and, where a meaning changed, their dependents.` / `This may call the LLM, which can take a long time and cost money. Proceed?`
 10. Below-threshold tracing line (re-approved 2026-09-12; `entity … its` at
     n = 1, `theory` at M = 1):
     `[Semantic_Embedding] interpreting about <n> new or outdated entities in <M> theories, and their dependents where a meaning changed`
@@ -951,6 +960,8 @@ Approved 2026-09-08:
     `[Semantic_Embedding] <theory>: all <T> entities are already interpreted in the semantic database, nothing to ask.`
     `[Semantic_Embedding] Interpreting <theory>: <T> entities; <M> are already interpreted, asking the LLM for <K> (or more).`
     `[Semantic_Embedding] Interpreting <theory>: <T> entities, none are in the semantic database yet, asking the LLM for all <T>.`
+    When some entries take a declared interpretation the line names them, and K
+    counts the rest (DECLARED_INTERPRETATION_PLAN.md §11 item 1).
 
 Host-log only (never shown): judge session failed; judge gave no verdict for
 some entries.

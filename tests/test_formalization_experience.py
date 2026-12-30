@@ -186,7 +186,7 @@ def test_a_record_of_seventeen_fields_reads_as_an_agents():
 def test_each_category_decodes_to_what_was_encoded(category):
     rec = exp_record(category)
     raw = S.Semantic_DB._encode(rec)
-    assert len(msgpack.unpackb(raw)) == S.RECORD_FIELD_COUNT == 18
+    assert len(msgpack.unpackb(raw)) == S.RECORD_FIELD_COUNT == 20
     assert S.Semantic_DB._decode(raw) == rec
     assert S.experience_category_of(S.Semantic_DB._decode(raw)) == category
 

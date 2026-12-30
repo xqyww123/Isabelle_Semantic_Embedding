@@ -11,9 +11,9 @@ ML \<open>
 let
   val _ = Remote_Procedure_Calling.load ["Isabelle_Semantic_Embedding"]
   fun persistent thy = Theory_Hash.is_persistent (Theory_Hash.hash_of thy)
-  fun has_digest (_, _, _, _, _, _, _, _, _, d, _) = is_some d
-  fun has_deps (_, _, _, _, _, _, _, _, _, _, deps) = not (null deps)
-  fun strip (_, nm, p, _, uk, _, _, _, _, _, _) = (nm, p, uk)
+  fun has_digest (_, _, _, _, _, _, _, _, _, d, _, _) = is_some d
+  fun has_deps (_, _, _, _, _, _, _, _, _, _, deps, _) = not (null deps)
+  fun strip (_, nm, p, _, uk, _, _, _, _, _, _, _) = (nm, p, uk)
 
   (* a theory from the heap: persistent *)
   val heap = \<^theory>\<open>Product_Type\<close>

@@ -74,12 +74,15 @@ fun run (force : bool) names state =
     val _ = List.app Theory_Hash_Store.store_theory_hash roots
 
     (* Mode 4 / dry run (CHECK_OUTDATE_PLAN.md §8): the entity count n is the one
-       workload number: the cone's changed / uncached entities against the store as it
-       stands now.  A "Yes" may buy more (a CHANGED verdict of the semantic change gate
+       workload number shown: the cone's changed / uncached entities against the store as
+       it stands now.  A "Yes" may buy more (a CHANGED verdict of the semantic change gate
        enrols dependents) or fewer (an ancestor theory's UNCHANGED verdict walls off a
-       dependent counted here; SEMANTIC_CHANGE_GATE_PLAN.md §5.2); exact at zero.  The
-       theory names only show the user the scope. *)
-    val (work_names, n) = Semantic_Store.dry_run force false roots
+       dependent counted here, SEMANTIC_CHANGE_GATE_PLAN.md §5.2; the LLM interprets no
+       entity whose text is declared); exact at zero.  n_others counts the texts declared
+       for other theories' entities that are still to be written or taken away, which asks
+       no LLM (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7).  The theory names only
+       show the user the scope. *)
+    val (work_names, n, n_others) = Semantic_Store.dry_run force false roots
     val m = length work_names
 
     (* Phase 2: vector completion (missing-only) of the user's own records for the
@@ -97,12 +100,24 @@ fun run (force : bool) names state =
         (case Semantic_Store.extract_user_error message of
           SOME human => error human
         | NONE => error ("Vector embedding failed: " ^ message))
+
+    (* roots, NOT work: interpret_with_parallel re-derives the cone itself and needs
+       the interpreted ancestors as relay nodes. *)
+    (* `Context.Proof ctxt`, not a root: the roots may be other theories, and
+       only the command's own context sees a `declare
+       [[Semantic_Embedding.interpretation_driver]]` made above this command. *)
+    fun go () =
+      (case Semantic_Store.interpret_with_parallel (Context.Proof ctxt) force false roots of
+        SOME () => embed_phase ()
+      | NONE => error Semantic_Store.lock_busy_error)
   in
     (* n = 0 with unmarked theories still in scope is possible (every entity already
        cached): the dry run marks nothing (CHECK_OUTDATE_PLAN.md write-back
        discipline 3), so those theories are simply re-scanned next time.  That scan
        is cheap, and only a completed live run may mark. *)
-    if n = 0 then (writeln "[Semantic_Embedding] Nothing to interpret."; embed_phase ())
+    if n = 0 andalso n_others = 0 then
+      (writeln "[Semantic_Embedding] Nothing to interpret."; embed_phase ())
+    else if n = 0 then go ()
     else
       let
         (* Name the theories, not just the counts: "11 theories" gives the user nothing
@@ -124,18 +139,9 @@ fun run (force : bool) names state =
           " new or outdated:\n",
           listing, "\n",
           "The run interprets these and, where a meaning changed, their dependents.\n",
-          "This calls the LLM: it may take a long time and cost money.\n",
+          "This may call the LLM, which can take a long time and cost money.\n",
           "Afterwards, the missing vector embeddings of the entities interpreted on this machine\n\
           \are computed as well (embedding API; far cheaper)."]
-        (* roots, NOT work: interpret_with_parallel re-derives the cone itself and needs
-           the interpreted ancestors as relay nodes. *)
-        (* `Context.Proof ctxt`, not a root: the roots may be other theories, and
-           only the command's own context sees a `declare
-           [[Semantic_Embedding.interpretation_driver]]` made above this command. *)
-        fun go () =
-          (case Semantic_Store.interpret_with_parallel (Context.Proof ctxt) force false roots of
-            SOME () => embed_phase ()
-          | NONE => error Semantic_Store.lock_busy_error)
       in
         if capable then
           let

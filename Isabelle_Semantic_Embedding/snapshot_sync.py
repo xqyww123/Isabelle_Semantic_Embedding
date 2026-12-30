@@ -468,7 +468,7 @@ def _check_no_afp_vectors(data_dir: str, store_names: 'list[str]') -> None:
             afp_theories = {
                 bytes(k[:16]) for k, v in txn.cursor()
                 if len(k) > 16 and not is_xor_prefixed_key(k)
-                and _position_tree(Semantic_DB._decode(v)) == "AFP"}
+                and _position_tree(Semantic_DB._decode(v).position) == "AFP"}
             for store in store_names:
                 env = lmdb.open(os.path.join(data_dir, store), readonly=True, lock=False)
                 with env.begin() as vtxn:
@@ -836,6 +836,11 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     ``"declared"`` (ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §5.5): a declared
     experience's record, a cache that a machine with the heap writes again.
 
+    ``"outside"`` (ai-artifacts/EXPORT_OUTSIDE_THEOREMS_PLAN.md §3): a theorem or rule
+    whose source file is of neither the distribution nor the AFP.  Its key does not name
+    the theory that states it, so `remove` may not reach it.  A record under its own
+    theory's key is not withheld for this: `export` refuses it, and `remove` works.
+
     Registry and theory-status keys, 16-byte hashes, follow the same test.  Refuses when
     the rule would lose records (`_check_current_interpreted`).
 
@@ -845,7 +850,8 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
     inside a conda post-link hook."""
     from Isabelle_RPC_Host.theory_hash import is_persistent
     from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
-    from .semantics import record_constituent_hashes, record_is_declared
+    from .semantics import (F_POSITION, record_constituent_hashes, record_is_declared,
+                            unpack_fields)
     from .theory_hash_registry import current_hashes, load_theory_generations
     generations = load_theory_generations()
     current = current_hashes(generations)
@@ -857,12 +863,15 @@ def _withheld_reason() -> 'Callable[[bytes, bytes], str | None]':
             return "wip"                 # the 0xF0 global version counter
         if record_is_declared(key, val):
             return "declared"
-        names = record_constituent_hashes(val) if is_xor_prefixed_key(key) else (key[:16],)
-        if names is None:
-            return None if is_persistent(key) else "wip"
-        if not all(is_persistent(h) for h in names):
+        xor = is_xor_prefixed_key(key)
+        names = record_constituent_hashes(val) if xor else (key[:16],)
+        if not all(is_persistent(h) for h in ((key,) if names is None else names)):
             return "wip"
-        return None if superseded.isdisjoint(names) else "superseded"
+        if names is not None and not superseded.isdisjoint(names):
+            return "superseded"
+        if xor and _position_tree(unpack_fields(val)[F_POSITION]) == "other":
+            return "outside"
+        return None
 
     return _withheld
 
@@ -928,11 +937,12 @@ def _check_current_interpreted(generations: 'dict[str, list[tuple[bytes, int]]]'
 
 # The fields only the build store keeps (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md
 # §3.10, A9): version and interpreted_at are this store's counter values, which must
-# not leave it (SEMANTIC_CHANGE_GATE_PLAN.md §6.3), and the rest serve only its own
-# next migration.
+# not leave it (SEMANTIC_CHANGE_GATE_PLAN.md §6.3); replaced_interpretation is not the
+# text that is shown (DECLARED_INTERPRETATION_PLAN.md §6); the rest serve only this
+# store's own next migration.
 _BUILD_ONLY_FIELDS = dict.fromkeys((
     "semantic_digest", "deps", "version", "interpreted_at", "baseline_interpretation",
-    "migrated_from"))
+    "migrated_from", "replaced_interpretation"))
 
 
 def _shipped_record(rec: 'Any') -> bytes:
@@ -941,13 +951,13 @@ def _shipped_record(rec: 'Any') -> bytes:
     return Semantic_DB._encode(rec._replace(**_BUILD_ONLY_FIELDS))
 
 
-def _position_tree(rec: 'Any') -> 'str | None':
-    """Which tree a record's entity is declared in: "AFP", "distribution", "other" (an
-    absolute path of the build machine), or None when it has no position.  The three
-    forms are Tools/entity_position.ML's."""
-    if rec.position is None:
+def _position_tree(position: 'Any') -> 'str | None':
+    """Which tree the entity of a record with this position is declared in: "AFP",
+    "distribution", "other" (an absolute path of the build machine), or None when it has
+    no position.  The three forms are Tools/entity_position.ML's."""
+    if position is None:
         return None
-    path = rec.position[0]
+    path = position[0]
     return ("AFP" if path.startswith("$AFP/") else
             "distribution" if path.startswith("~~/") else "other")
 
@@ -958,7 +968,7 @@ def _in_afp(key: bytes, rec: 'Any', afp_theories: 'set[bytes]') -> bool:
     that states it, so an AFP lemma about lists names the distribution only; and a
     record without a position may still name an AFP theory."""
     from Isabelle_RPC_Host.universal_key import is_xor_prefixed_key
-    if _position_tree(rec) == "AFP":
+    if _position_tree(rec.position) == "AFP":
         return True
     if is_xor_prefixed_key(key):
         return any(bytes(h) in afp_theories for _, h in rec.theory_constituents or ())
@@ -1003,7 +1013,10 @@ def export(outdir: str) -> dict:
 
       ① omit tombstoned keys everywhere -- records AND their vectors; the
         tombstones themselves never ship (``iter_items`` and the L23 vector
-        resolution give this for free) -- and whatever `_withheld_reason` names;
+        resolution give this for free) -- and whatever `_withheld_reason` names, of
+        which the "outside" theorems are printed by name; any other record from outside
+        the distribution and the AFP stops the export.  The theories whose declarations
+        gave a shipped text are printed too;
       ② rebuild the experience index over the records it ships (the input's live
         index is NOT shipped);
       ③ the vectors of the AFP's records (`_in_afp`) go to the second payload, every
@@ -1020,7 +1033,8 @@ def export(outdir: str) -> dict:
     from collections import Counter
     from Isabelle_RPC_Host.theory_hash import THEORY_HASH_MAP_SIZE
     from Isabelle_RPC_Host.universal_key import EntityKind, is_xor_prefixed_key
-    from .semantics import SEMANTICS_MAP_SIZE, Semantic_DB, document_text_of
+    from .semantics import (F_NAME, SEMANTICS_MAP_SIZE, Semantic_DB, document_text_of,
+                            unpack_fields)
     from .semantic_embedding import VECTOR_MAP_SIZE, Vector_Store, vector_store_names
     from .experience_index import Experience_Index
     from . import theory_hash_registry
@@ -1039,24 +1053,31 @@ def export(outdir: str) -> dict:
     _log("  exporting records...")
     out = _Store_Writer(os.path.join(data_dir, "semantics.lmdb"), SEMANTICS_MAP_SIZE)
     dropped: 'Counter[str]' = Counter()
+    outside: 'set[str]' = set()                    # names of the "outside" theorems
+    declaring: 'Counter[str]' = Counter()          # shipped declared texts, by theory
     afp_theories: 'set[bytes]' = set()
     elsewhere: 'set[str]' = set()                  # source files outside the two trees
     exp_tag = int(EntityKind.EXPERIENCE)
     experiences: 'list[tuple[bytes, bytes]]' = []
     for k, v in Semantic_DB.iter_items():
         if (reason := withheld(k, v)) is not None:
-            dropped[reason] += 1
+            if reason == "outside":
+                outside.add(unpack_fields(v)[F_NAME])
+            else:
+                dropped[reason] += 1
             continue
         if len(k) <= 16:
             out.put(k, v)                          # a theory-status record
             continue
         # An undecodable record stops the export rather than ship unstripped.
         rec = Semantic_DB._decode(v)
-        tree = _position_tree(rec)
+        tree = _position_tree(rec.position)
         if tree == "AFP" and not is_xor_prefixed_key(k):
             afp_theories.add(k[:16])
         elif tree == "other":
             elsewhere.add(rec.position[0])
+        if rec.declaring_theory is not None:
+            declaring[rec.declaring_theory] += 1
         shipped = _shipped_record(rec)
         if len(k) == 32 and k[16] == exp_tag:
             experiences.append((k, shipped))
@@ -1071,6 +1092,15 @@ def export(outdir: str) -> dict:
             f"the distribution and the AFP: {', '.join(sorted(elsewhere)[:5])}"
             f"{', ...' if n > 5 else ''}. Remove these theories (`isabelle-semantics remove`), "
             f"or collect them from $AFP.")
+    if outside:
+        n = len(outside)
+        _log(f"  left out {n} theorem{'' if n == 1 else 's'} declared outside the "
+             f"distribution and the AFP: {', '.join(sorted(outside))}")
+    if declaring:
+        n = declaring.total()
+        _log(f"  {n} interpretation{' was' if n == 1 else 's were'} declared in "
+             f"{'theory' if len(declaring) == 1 else f'{len(declaring)} theories:'} "
+             f"{', '.join(sorted(declaring))}")
 
     # ② the system experience index of the payload.
     _log("  building the experience index...")

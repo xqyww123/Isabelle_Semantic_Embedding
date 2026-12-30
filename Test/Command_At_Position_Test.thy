@@ -590,16 +590,17 @@ local
   val _ = check "D6 literal qeds" (src (literal qed_nested) = SOME "qed" andalso
     src (literal qed_outer) = SOME "qed")
 
-  (* D7: facts noted in a goal's after_qed sit at its concluding command: answered by the
+  (* D7: facts noted in a goal's after_qed sit at its concluding command, or at the goal
+     command where HOL's build forked the proof (Toplevel.element_result): answered by the
      export DB, paired in the cut of the export DB's text of Product_Type.thy *)
   val bool_expand = fact_pos \<^unchecked_name>\<open>Product_Type.bool.expand\<close>
   val prod_expand = fact_pos \<^unchecked_name>\<open>Product_Type.prod.expand\<close>
   val bool_goal = "free_constructors (discs_sels) case_bool for True | False"
   val prod_goal = "free_constructors case_prod for Pair fst snd"
   val _ = check ("D7 premise: bool.expand is literally at " ^ \<^make_string> (literal bool_expand))
-    (src (literal bool_expand) = SOME "by auto")
+    (member (op =) [SOME "by auto", SOME bool_goal] (src (literal bool_expand)))
   val _ = check ("D7 premise: prod.expand is literally at " ^ \<^make_string> (literal prod_expand))
-    (src (literal prod_expand) = SOME "qed")
+    (member (op =) [SOME "qed", SOME prod_goal] (src (literal prod_expand)))
   val _ = check ("D7 bool.expand: " ^ \<^make_string> (declaring bool_expand))
     (src (declaring bool_expand) = SOME bool_goal)
   val _ = check ("D7 prod.expand, after a long structured proof: " ^

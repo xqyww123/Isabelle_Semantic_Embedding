@@ -45,6 +45,7 @@ from .semantics import (
     Semantic_DB,
     SemanticRecord,
     _resolve_embedding_config,
+    normalize_interpretation,
     is_tombstone,
     unpack_thy_status,
 )
@@ -320,6 +321,9 @@ class Entry(NamedTuple):
     # scan time on the ML side; empty when the digest step skipped the entry.
     # An entry is increment-tracked iff it carries a digest or any edges.
     deps: "list[bytes] | None" = None
+    # the interpretation the theory's text declares for the entity, normalized as it is
+    # stored (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.2); None: none
+    declared_interpretation: "str | None" = None
 
     @property
     def line_number(self) -> int:
@@ -638,10 +642,11 @@ class AgentTask:
         if not raw:
             return (0, 0, 0, 0, 0.0)
         prev = unpack_thy_status(raw)
-        return tuple(prev.get(k, 0) for k in _COST_KEYS)  # type: ignore[return-value]
+        *tokens, cost_usd = (prev.get(k, 0) for k in _COST_KEYS)
+        return (*tokens, float(cost_usd))  # type: ignore[return-value]  # ML unpacks a real
 
-    def write_cost(self) -> tuple[int, int, int, int, float]:
-        """Accumulate cost into the LMDB store. Returns updated cumulative totals.
+    def write_cost(self) -> None:
+        """Accumulate cost into the LMDB store.
 
         Read-modify-write: copy-up-then-modify (plan §3.1).  The previous status
         is read through the layers (user first, tombstone = start fresh, then
@@ -664,9 +669,8 @@ class AgentTask:
             elif raw is None:
                 raw = Semantic_DB._system_get(self.theory_key)   # copy-up
             prev = unpack_thy_status(raw) if raw else {}
-            total = tuple(prev.get(k, 0) + d for k, d in zip(_COST_KEYS, delta))
             data = dict(prev)      # preserve every field this write does not touch
-            data.update(zip(_COST_KEYS, total))
+            data.update({k: prev.get(k, 0) + d for k, d in zip(_COST_KEYS, delta)})
             if self.cost_prefix:
                 data.update({self.cost_prefix + k: prev.get(self.cost_prefix + k, 0) + d
                              for k, d in zip(_COST_KEYS, delta)})
@@ -692,7 +696,6 @@ class AgentTask:
         self.total_cache_read_tokens = 0
         self.total_output_tokens = 0
         self.total_cost_usd = 0.0
-        return total  # type: ignore[return-value]
 
 
 class InterpretationTask(AgentTask):
@@ -708,11 +711,14 @@ class InterpretationTask(AgentTask):
                  emb_store: 'Semantic_Vector_Store | None' = None,
                  run_state: RunState | None = None,
                  make_judge_driver: 'Callable[[JudgeTask], InterpretationDriver] | None' = None,
-                 migration: 'MigrationContext | None' = None, epsilon: int):
+                 migration: 'MigrationContext | None' = None, epsilon: int,
+                 theory_finished: bool = True):
         super().__init__(connection, file_path, theory_longname, theory_key,
                          entries, driver, model)
         self.migration = migration
         self.epsilon = epsilon
+        # Whether the whole theory was read (`interpret_file`).
+        self.theory_finished = theory_finished
         self._close_round = 0
         self.unicode_file_path = unicode_file_path or file_path
         self._first_turn_sent = False
@@ -727,6 +733,9 @@ class InterpretationTask(AgentTask):
         # scan, written back from inside every gate transaction, read by every
         # eff* (plan §15.5, §15.8).  The task carries no pre-run record, so a
         # second gate on an entity cannot roll a committed version back (§3).
+        # An entry's record is its `own` one: another theory's text shown in
+        # front of it is not this run's business
+        # (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7).
         self.rec_cache = rec_cache if rec_cache is not None else {}
         # The theory-internal reverse graph: dependents[j] = the entries whose
         # deps name entry j (§15.8 item 5); read by the propagation (§5.3.1).
@@ -741,7 +750,8 @@ class InterpretationTask(AgentTask):
         for i, entry in enumerate(self.entries):
             if state is None or self.state[i] == state:
                 reason, snapshot = _scan_criterion(
-                    entry, self.rec_cache[entry.universal_key], eff, self.epsilon)
+                    entry, self.rec_cache[entry.universal_key], eff, self.epsilon,
+                    self.theory_longname, self.theory_finished)
                 if reason is not None:
                     yield i, reason, snapshot
 
@@ -765,6 +775,24 @@ class InterpretationTask(AgentTask):
             self.migration.log.event("close", theory=self.theory_longname,
                                      round=self._close_round, raised=raised, enrolled=enrolled)
         return bool(enrolled)
+
+    def own_answer(self, idx: int) -> str | None:
+        """The text the run itself answers entry `idx` with, or None: the LLM is
+        asked (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.4).  It is the entry's
+        declared text, or the stored text when that stands (`_stands`): `_write`
+        would keep it, whatever the LLM said."""
+        e = self.entries[idx]
+        return _own_answer(e, self.rec_cache[e.universal_key],
+                           self.theory_longname, self.theory_finished)
+
+    def next_batch(self) -> list[int]:
+        """The next batch for the LLM.  The queued entries the run answers itself are
+        answered first: here, and not where they are enrolled, because an answer
+        starts a gate in the task group, which the seeds are enrolled before."""
+        for i in list(self._queue):
+            if self.state[i] == _QUEUED and (text := self.own_answer(i)) is not None:
+                self.on_answer(i, text)
+        return super().next_batch()
 
     def session_started(self) -> None:
         # A fresh session has seen no batch: its first prompt takes the
@@ -985,9 +1013,10 @@ def mk_answer_tool(task: InterpretationTask) -> SdkMcpTool[Any]:
             # `entries` list (a lookup through a deduplicated label list once
             # wrote translations onto neighbouring entries' universal_keys).
             # An entry this run did not ask for is refused (plan §15.8): it
-            # starts no gate.
+            # starts no gate.  The LLM is not asked for one the run answers itself.
             idx = task._label_to_idx.get(key)
-            if idx is None or task.state[idx] == _NOT_ENROLLED:
+            if (idx is None or task.state[idx] == _NOT_ENROLLED
+                    or task.own_answer(idx) is not None):
                 errors.append(f"Unknown entry: {' '.join(key)!r}")
                 continue
             # Strip lone UTF-16 surrogates the model occasionally emits mid math-
@@ -1151,6 +1180,48 @@ def _msg_unanswered(theory: str, missing: list[str], total: int) -> str:
             f"{shown}{more}\n"
             f"The theory has NOT been marked as interpreted; re-running will retry it.")
 
+def _msg_opening(theory: str, n: int, n_cached: int, n_own: int) -> str:
+    """The opening line of a run that answers `n_own` > 0 of a theory's `n` entities
+    itself (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §11); `n_cached` are not stale."""
+    n_asked = n - n_cached - n_own
+    clauses = []
+    if n_cached:
+        clauses.append(f"{n_cached} {'is' if n_cached == 1 else 'are'} already interpreted")
+    clauses.append(f"{n_own} {'takes' if n_own == 1 else 'take'} a declared interpretation")
+    if n_asked:
+        clauses.append(f"asking the LLM for {n_asked}{' (or more)' if n_cached else ''}")
+    return (f"Interpreting {theory}: {n} {'entity' if n == 1 else 'entities'}; "
+            f"{', '.join(clauses)}.")
+
+
+#: The kinds of `declared_for_others`, as the line on a withdrawn text names them.
+_NAMED_KIND_WORDS = {
+    EntityKind.CONSTANT: "constant", EntityKind.TYPE: "type", EntityKind.CLASS: "class",
+    EntityKind.LOCALE: "locale", EntityKind.THEOREM_COLLECTION: "collection"}
+
+
+def _msgs_for_others(theory: str, others: 'Semantic_DB.Texts_For_Others') -> list[str]:
+    """The lines on the entities of other theories that take `theory`'s text and that
+    lose it (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §11)."""
+    lines = []
+    n = len(others.given)
+    if n == 1:
+        lines.append(f"{theory}: 1 entity outside this theory takes the interpretation "
+                     f"declared here.")
+    elif n:
+        lines.append(f"{theory}: {n} entities outside this theory take the interpretations "
+                     f"declared here.")
+    n = len(others.withdrawn)
+    if n == 1:
+        [rec] = others.withdrawn
+        lines.append(f"{theory}: no interpretation is declared here any more for the "
+                     f"{_NAMED_KIND_WORDS[rec.kind]} \"{rec.name}\".")
+    elif n:
+        lines.append(f"{theory}: no interpretations are declared here any more for {n} "
+                     f"entities outside this theory.")
+    return lines
+
+
 class TransientAgentError(Exception):
     """A server-side failure worth one more attempt.  Falls into `_run_agent`'s
     recycle handler, which is bounded by _MAX_AGENT_RECYCLES."""
@@ -1304,13 +1375,42 @@ class _EffStar:
         return snapshot > (rec.interpreted_at or 0), snapshot
 
 
-def _scan_criterion(e: Entry, rec: SemanticRecord | None, eff: _EffStar,
-                    epsilon: int) -> tuple[str | None, int | None]:
-    """The scan's staleness test for wire entry `e` and its record: the
-    criterion that finds it stale ("uncached", "digest", "deps", "eff") or
-    None, and eff* when computed."""
+def _stands(rec: SemanticRecord, theory: str, theory_finished: bool) -> bool:
+    """Whether the text of `rec`, the own record of an entry of `theory` that has no
+    declared text, is a declared one that stands
+    (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.3): another theory declared it, or
+    `theory` itself, which was not read whole -- the declaration may be further down."""
+    return rec.declaring_theory is not None and not (
+        rec.declaring_theory == theory and theory_finished)
+
+
+def _own_answer(e: Entry, rec: SemanticRecord | None, theory: str,
+                theory_finished: bool) -> str | None:
+    """`InterpretationTask.own_answer`, on the entry's own record."""
+    if e.declared_interpretation is not None:
+        return e.declared_interpretation
+    return (rec.interpretation if rec is not None and _stands(rec, theory, theory_finished)
+            else None)
+
+
+def _scan_criterion(e: Entry, rec: SemanticRecord | None, eff: _EffStar, epsilon: int,
+                    theory: str, theory_finished: bool) -> tuple[str | None, int | None]:
+    """The scan's staleness test for wire entry `e` of `theory` and its own record: the
+    criterion that finds it stale ("uncached", "declared", "undeclared", "digest",
+    "deps", "eff") or None, and eff* when computed.
+
+    "declared": the theory declares another text than the stored one, or the record does
+    not say that the text is this theory's declaration.  "undeclared": the stored text is
+    this theory's declaration, which is gone.  Both come before the test on the digest:
+    they are the only ones for an entry without one
+    (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.3)."""
     if rec is None or rec.interpretation is None:
         return "uncached", None
+    if e.declared_interpretation is not None:
+        if (rec.interpretation, rec.declaring_theory) != (e.declared_interpretation, theory):
+            return "declared", None
+    elif rec.declaring_theory is not None and not _stands(rec, theory, theory_finished):
+        return "undeclared", None
     if e.semantic_digest is None and not e.deps:
         return None, None
     if e.semantic_digest is not None and rec.semantic_digest != e.semantic_digest:
@@ -1506,12 +1606,30 @@ def _write(task: InterpretationTask, idx: int, rec: 'SemanticRecord | None',
     tracked kind and no digest and must NOT be given a baseline): `judged` =
     the entry has a digest (§3 rows 1-5); `has_gate_fields` = digest or deps
     (false only for entries the digest step skipped and for collections /
-    methods, which get None everywhere, D15)."""
+    methods, which get None everywhere, D15).
+
+    A declared text that stands is kept, and only the other fields are written
+    (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.5).  It is read in the transaction:
+    of two theories that state one theorem, each scans before the other writes."""
     e = task.entries[idx]
     judged = e.semantic_digest is not None
     has_gate_fields = judged or bool(e.deps)
     with _note_on_failure(f"while writing the interpretation of {e.name}"), \
          Semantic_DB.gate_write() as w:
+        declaring_theory = None
+        if e.declared_interpretation is not None:
+            declaring_theory = task.theory_longname
+        else:
+            stored = w.stored(e.universal_key)
+            stored = stored and stored.own
+            # The first test: this run answered the entry with a stored text, which
+            # another theory may have replaced since.
+            if stored is not None and (
+                    task.own_answer(idx) is not None
+                    or _stands(stored, task.theory_longname, task.theory_finished)):
+                assert stored.interpretation is not None, "a declared text"
+                task.results[idx] = text = stored.interpretation
+                declaring_theory = stored.declaring_theory
         if not judged:
             # theorem-alike (deps present): the stored version, else ε; never
             # a mint (I2).  Skipped by the digest step, collection, method:
@@ -1548,8 +1666,8 @@ def _write(task: InterpretationTask, idx: int, rec: 'SemanticRecord | None',
             position=e.position, from_collection=e.from_collection,
             semantic_digest=digest, deps=deps, version=version,
             interpreted_at=ia, baseline_interpretation=baseline,
-            migrated_from=migrated_from)
-    task.rec_cache[e.universal_key] = written    # "rec_cache == store" for every later eff*
+            migrated_from=migrated_from, declaring_theory=declaring_theory)
+    task.rec_cache[e.universal_key] = written.own    # "rec_cache == store" for every later eff*
     task.state[idx] = _DONE
     return judged and verdict is _Verdict.CHANGED
 
@@ -1566,7 +1684,7 @@ def _raise_snapshot(task: InterpretationTask, idx: int, ia: int) -> tuple[bytes,
         task.rec_cache[key] = w.update_gate_fields(
             key, semantic_digest=r.semantic_digest, deps=r.deps,
             version=r.version, interpreted_at=ia,
-            baseline_interpretation=r.baseline_interpretation)
+            baseline_interpretation=r.baseline_interpretation).own
     return key, r.interpreted_at, ia
 
 
@@ -1629,6 +1747,10 @@ async def _gate(task: InterpretationTask, idx: int) -> None:
         if e.semantic_digest is not None and rec is not None and rec.semantic_digest is not None:
             if rec.baseline_interpretation is None:
                 row, verdict = 2, _Verdict.CHANGED  # §3 row 2: a record from before the gate
+            elif text in (rec.interpretation, rec.baseline_interpretation):
+                # §3 row 6: the stored text was judged against the baseline, or is it,
+                # and the judge sees nothing but the two texts.
+                row, verdict = 6, _Verdict.UNCHANGED
             else:
                 sim = await _prefilter(task, e, rec.baseline_interpretation, text)
                 if sim is not None and sim < _GATE_SIMILARITY:
@@ -1733,12 +1855,35 @@ def _stop_if_cancelled() -> None:
         raise asyncio.CancelledError()
 
 
+async def _next_batch(task: AgentTask) -> list[int]:
+    """`task`'s next batch, waited for while a gate or the closing scan may still
+    enrol entries; [] when nothing is left (plan §5.3, §5.3.3)."""
+    while True:
+        batch = task.next_batch()
+        if batch:
+            return batch
+        if task.gates_running:
+            await task.wait_for_progress()
+            continue
+        try:
+            enrolled = task.close()
+        except FatalAgentError:
+            raise
+        except Exception as exc:
+            # A store failure, not the session's: recycling cannot help.
+            raise FatalAgentError(detail=f"closing scan: {exc!r}") from exc
+        if not enrolled:
+            return []
+
+
 async def _run_agent(make_driver: Callable[[], InterpretationDriver],
                      task: AgentTask) -> None:
     """Drive agent sessions over `task`'s queue until it is empty, every gate
     has finished and the closing scan enrols nothing (plan §5.3, §5.3.3): one
     turn per batch, the batch's unanswered entries retried, the session kept
-    open while a gate or the closing scan may still enrol.
+    open while a gate or the closing scan may still enrol.  A session is opened
+    only once there is a batch for it
+    (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.4).
 
     `make_driver` builds a FRESH driver per attempt — every recycle path below
     re-enters through it, which is what discards a poisoned conversation; the
@@ -1750,30 +1895,19 @@ async def _run_agent(make_driver: Callable[[], InterpretationDriver],
     throttled = 0       # consecutive rate-limit hits; reset by a completed turn
     while True:
         try:
+            batch = await _next_batch(task)
+            if not batch:
+                return
             async with make_driver() as driver:
                 task.session_started()
-                while True:
-                    batch = task.next_batch()
-                    if not batch:
-                        if not task.gates_running:
-                            try:
-                                enrolled = task.close()
-                            except FatalAgentError:
-                                raise
-                            except Exception as exc:
-                                # A store failure, not the session's: recycling cannot help.
-                                raise FatalAgentError(detail=f"closing scan: {exc!r}") from exc
-                            if enrolled:
-                                continue
-                            break
-                        await task.wait_for_progress()
-                        continue
+                while batch:
                     _log.info("agent: sending %d entries (%d gates running)",
                               len(batch), task.gates_running)
                     task.begin_turn(batch, retry=False)
                     await driver.run_turn(task.build_prompt(batch))
                     throttled = 0
                     await _retry_unanswered(driver, task)
+                    batch = await _next_batch(task)
             _log.info("total usage: input=%d cache_write=%d cache_read=%d output=%d tokens, cost=$%.4f",
                       task.run_input_tokens, task.run_cache_creation_tokens,
                       task.run_cache_read_tokens, task.run_output_tokens, task.run_cost_usd)
@@ -1839,7 +1973,9 @@ async def interpret_file(
     driver: str = "",
     dry_run: bool = False,
     migration: MigrationContext | None = None,
-) -> InterpretationResult | int:
+    theory_finished: bool = True,
+    declared_for_others: dict[universal_key, str] | None = None,
+) -> InterpretationResult | tuple[int, int]:
     """Interpret entities from an Isabelle theory file.
 
     Looks up cached interpretations in LMDB. For uncached entries, launches
@@ -1855,24 +1991,42 @@ async def interpret_file(
         driver: The Isabelle side's `"<Driver>[.<model>]"` choice, "" if it made
             none; `_resolve_driver` decides what actually runs.
         dry_run: Mode 4 (CHECK_OUTDATE_PLAN.md §8): stop after the scan and
-            return the seed set's size against the store as it stands now --
+            return two numbers.  The first is the seed set's size against the
+            store as it stands now --
             per theory, against the store state this scan read, every counted
-            seed is sent (the dependents the gate enrols are not counted),
-            summed over a
+            seed is sent but those the run answers itself (a declared text,
+            another theory's that stands; the dependents the gate enrols are
+            not counted), summed over a
             cone neither bound (an ancestor theory's UNCHANGED verdict can
-            wall off a seed counted here; plan §5.2); exact at zero.  No LLM
+            wall off a seed counted here; plan §5.2); exact at zero.  The
+            second counts the entities of other theories a live run would write
+            for `declared_for_others`, which asks no LLM
+            (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7).  No LLM
             runs, no cost is written, and the theory is never marked
             interpreted.
         migration: The run's migration context
             (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.1); None when the
             switch is off or the theory is WIP.
+        theory_finished: Whether `entries` and `declared_for_others` come from the
+            whole theory; False when the run was started inside it, where a
+            declaration that is not seen may stand further down
+            (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §1 item 15).
+        declared_for_others: The interpretations the theory declares for named
+            entities of other theories, by their keys, normalized (§5.7 there).
 
     Returns:
         InterpretationResult with per-entry interpretations, pretty-prints,
         and cost summaries (current run + cumulative); under ``dry_run``, the
-        seed count.
+        two counts.
     """
     n = len(entries)
+    declared_for_others = declared_for_others or {}
+    # What the predecessor of a theory under a new hash declared for others.
+    inherited = migration.declared_keys(bytes(theory_key)) if migration is not None else set()
+    if not (entries or declared_for_others or inherited
+            or Semantic_DB.declared_keys(theory_key)):
+        return (0, 0) if dry_run else InterpretationResult(
+            [], [], _NO_COST, CostSummary(*AgentTask.historical_cost(theory_key)))
 
     # Inherit RPC server's logging configuration (idempotent, no race).  The
     # driver package gets it too: its loggers are NOT children of this module's,
@@ -1908,6 +2062,9 @@ async def interpret_file(
         # The migration step (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.5-3.7):
         # the previous generation's records copied in, before the scan reads them.
         step = await migration.migrate(theory_longname, entries, rec_cache)
+    for e in entries:
+        if (r := rec_cache[e.universal_key]) is not None:
+            rec_cache[e.universal_key] = r.own
     recs = [rec_cache[e.universal_key] for e in entries]
     # ε for a version-less record (§9 "ε epoch"): read, never put -- the gate
     # takes its own ε from its own transaction.
@@ -1916,7 +2073,8 @@ async def interpret_file(
     seeds: list[int] = []
     scanned: list[dict[str, Any]] = []      # the `scan` events (migration plan §3.12)
     for i, (e, rec) in enumerate(zip(entries, recs)):
-        stale, eff_star = _scan_criterion(e, rec, eff, epsilon)
+        stale, eff_star = _scan_criterion(e, rec, eff, epsilon, theory_longname,
+                                          theory_finished)
         cached = rec is not None and rec.interpretation is not None
         if stale is None:
             assert rec is not None
@@ -1932,7 +2090,7 @@ async def interpret_file(
     if migration is not None:
         migration.log.write("scan", scanned)
         line = migration.count(entries, step, seeds)
-        if dry_run:
+        if dry_run and entries:
             await _report(f"{theory_longname}: {line}")
 
     # The theory-internal dependency graph, reversed: dependents[j] lists the
@@ -1950,6 +2108,11 @@ async def interpret_file(
             if j is not None and j != i:
                 dependents[j].append(i)
 
+    def declare_for_others() -> 'Semantic_DB.Texts_For_Others':
+        return Semantic_DB.declare_for_others(
+            theory_longname, theory_key, declared_for_others, inherited,
+            theory_finished=theory_finished, dry_run=dry_run)
+
     if dry_run:
         # A LOWER BOUND on the live run's work: this theory's changed /
         # uncached entities.  Their dependents are not counted -- whether a
@@ -1963,24 +2126,34 @@ async def interpret_file(
         # The statement refresh is its only write, so an `expr`-only change
         # is refreshed even when the cone quotes zero (§5.3.2).
         _refresh_statements(entries, rec_cache, not_enrolled)
-        _log.info("interpret_file (dry run): %s -- %d of %d entries are seeds",
-                  theory_longname, len(seeds), n)
+        n_others = declare_for_others().count
+        _log.info("interpret_file (dry run): %s -- %d of %d entries are seeds, "
+                  "%d entities of other theories to write",
+                  theory_longname, len(seeds), n, n_others)
         if migration is not None:
             migration.log.event("theory_end", theory=theory_longname,
                                 seconds=round(time.monotonic() - started, 3),
                                 seeds=len(seeds), line=line)
-        return len(seeds)
+        return len(seeds), n_others
 
     # Resolve before any LLM work: a misspelt driver name is a configuration
-    # error and should say so immediately rather than mid-run.
-    driver_name, driver_cls, model = _resolve_driver_and_model(driver)
+    # error and should say so immediately rather than mid-run.  A theory without
+    # entities has no such work.
+    driver_name, driver_cls, model = (
+        _resolve_driver_and_model(driver) if entries else ("", None, ""))
 
     # Build Unicode pretty-prints for all entries
     pretty_prints = [_entry_head(e) for e in entries]
     n_cached = n - len(seeds)
+    n_own = sum(_own_answer(entries[i], recs[i], theory_longname, theory_finished) is not None
+                for i in seeds)
     # Say what is about to happen in words, not internal vocabulary: "entries/cached/to
     # interpret" means nothing to someone watching from a theory buffer.
-    if not seeds:
+    if not entries:
+        pass                    # only `declared_for_others` or its remains: its lines say it
+    elif n_own:
+        await _report(_msg_opening(theory_longname, n, n_cached, n_own))
+    elif not seeds:
         await _report(f"{theory_longname}: all {n} entities are already interpreted "
                       f"in the semantic database, nothing to ask.")
     elif n_cached:
@@ -1989,11 +2162,16 @@ async def interpret_file(
     else:
         await _report(f"Interpreting {theory_longname}: {n} entities, none are in the "
                       f"semantic database yet, asking the LLM for all {n}.")
-    current_cost = cumulative_cost = _NO_COST
+    current_cost = _NO_COST
     # What the `theory_end` event reports of the agent work (migration plan §3.12).
     spent: dict[str, Any] = {"interpreted": 0, "enrolled": 0, "driver": driver_name,
                              "model": model, "interpretation": _NO_COST._asdict(),
                              "judge": _NO_COST._asdict()}
+
+    # Before the session: this theory's entities are interpreted with these texts in view.
+    others = declare_for_others()
+    for line_of_others in _msgs_for_others(theory_longname, others):
+        await _report(line_of_others)
 
     if seeds:
         from .hover import mk_definition_tool, mk_hover_tool
@@ -2039,7 +2217,7 @@ async def interpret_file(
             rec_cache=rec_cache, dependents=dependents,
             emb_store=emb_store, run_state=run_state,
             make_judge_driver=make_judge_driver,
-            migration=migration, epsilon=epsilon,
+            migration=migration, epsilon=epsilon, theory_finished=theory_finished,
         )
         for i in not_enrolled:
             task.results[i] = results[i]
@@ -2126,14 +2304,11 @@ async def interpret_file(
         if stale is not None:
             raise RuntimeError(f"{task.entries[stale[0]].name} is still stale at completion "
                                f"(scan criterion {stale[1]!r})")
-        # Cost is flushed per turn by the driver, so this is normally
-        # a no-op flush; it still returns the up-to-date cumulative totals.
-        cum = task.write_cost()
         # current_cost = cost of THIS run: the interpretation session's
         # run-level accumulator (write_cost resets total_*, never run_*)
-        # plus the judge sessions' (§15.9).
+        # plus the judge sessions' (§15.9).  The drivers have flushed both,
+        # turn by turn.
         current_cost = task.run_cost().plus(task.judge_cost)
-        cumulative_cost = CostSummary(*cum)
         await _report(f"{theory_longname}: {task.n_interpreted()} entities interpreted; "
                       f"cost ${current_cost.cost_usd:.4f}.")
         spent.update(interpreted=task.n_interpreted(), enrolled=task.enrolled(),
@@ -2141,9 +2316,9 @@ async def interpret_file(
                      judge=task.judge_cost._asdict())
 
         results = list(task.results)     # 1:1 with `entries`; the store was written by the gates
-    else:
-        # All cached — read cumulative cost from DB
-        cumulative_cost = CostSummary(*AgentTask.historical_cost(theory_key))
+    # Read, not written back: a run that asked no LLM leaves the status's model and
+    # driver as they are.
+    cumulative_cost = CostSummary(*AgentTask.historical_cost(theory_key))
 
     # The statement refresh (§5.3.2), on every live path -- a theory with no
     # seed included.  The scan's not-enrolled list is the right one: every
@@ -2171,17 +2346,23 @@ _MISMATCHED_HALVES = (
     " together; PyPI ships the Python half alone).")
 
 
-def _payload_of_wire(arg: Any) -> 'tuple[str, str, bytes, str, MigrationContext | None, list[Entry]]':
-    """Decode the argument of Semantic_Store.interpret_file / its dry-run twin
-    (one `pack_arg` on the ML side, so one decoder here)."""
+def _payload_of_wire(arg: Any) -> dict[str, Any]:
+    """The argument of Semantic_Store.interpret_file / its dry-run twin (one
+    `pack_arg` on the ML side, so one decoder here), as `interpret_file`'s keyword
+    arguments."""
     from .migration import migration_context
-    if len(arg) != 6:
+    if len(arg) != 8:
         raise RuntimeError(
-            f"interpret_file payload has {len(arg)} components, expected 6:"
+            f"interpret_file payload has {len(arg)} components, expected 8:"
             + _MISMATCHED_HALVES)
-    (file_path, theory_longname, theory_key, driver, handle, raw_entries) = arg
-    return (file_path, theory_longname, bytes(theory_key), driver,
-            migration_context(handle), _entries_of_wire(raw_entries))
+    (file_path, theory_longname, theory_key, driver, handle, raw_entries,
+     theory_finished, declared_for_others) = arg
+    return dict(
+        file_path=file_path, theory_longname=theory_longname, theory_key=bytes(theory_key),
+        driver=driver, migration=migration_context(handle),
+        entries=_entries_of_wire(raw_entries), theory_finished=theory_finished,
+        declared_for_others={bytes(uk): normalize_interpretation(text)
+                             for uk, text in declared_for_others})
 
 
 @contextlib.contextmanager
@@ -2202,9 +2383,9 @@ def _failure_logged(migration: 'MigrationContext | None',
 def _entries_of_wire(raw_entries: Any) -> list[Entry]:
     from Isabelle_RPC_Host.universal_key import THM_RULE_KINDS
     for e in raw_entries:
-        if len(e) != 11:
+        if len(e) != 12:
             raise RuntimeError(
-                f"interpret_file wire entry has {len(e)} components, expected 11:"
+                f"interpret_file wire entry has {len(e)} components, expected 12:"
                 + _MISMATCHED_HALVES)
     return [
         Entry(
@@ -2234,21 +2415,20 @@ def _entries_of_wire(raw_entries: Any) -> list[Entry]:
                             if from_coll is not None else None),
             semantic_digest=bytes(digest) if digest is not None else None,
             deps=[bytes(u) for u in deps],
+            declared_interpretation=(normalize_interpretation(declared)
+                                     if declared is not None else None),
         )
         for kind, name, prop, position, uk, hint, prov, consts, from_coll,
-            digest, deps
+            digest, deps, declared
         in raw_entries
     ]
 
 
 @isabelle_remote_procedure("Semantic_Store.interpret_file")
 async def _interpret_file(arg: Any, connection: Connection) -> InterpretationResult:
-    (file_path, theory_longname, theory_key, driver, migration,
-     entries) = _payload_of_wire(arg)
-    with _failure_logged(migration, theory_longname):
-        result = await interpret_file(
-            connection, file_path, theory_longname, theory_key, entries, driver,
-            migration=migration)
+    payload = _payload_of_wire(arg)
+    with _failure_logged(payload["migration"], payload["theory_longname"]):
+        result = await interpret_file(connection, **payload)
     assert isinstance(result, InterpretationResult)  # not a dry run
     return result
 
@@ -2276,17 +2456,15 @@ async def _check_embedding_service(arg: Any, connection: Connection) -> None:
 
 
 @isabelle_remote_procedure("Semantic_Store.interpret_file_dry_run")
-async def _interpret_file_dry_run(arg: Any, connection: Connection) -> int:
+async def _interpret_file_dry_run(arg: Any, connection: Connection) -> tuple[int, int]:
     """Mode 4 (CHECK_OUTDATE_PLAN.md §8): count, over the same wire payload an
     ordinary run sends, the entries that are changed or uncached (the seed
-    set, plan §5.2).  The driver field arrives as "" and is never read --
-    nothing runs on this path."""
-    (file_path, theory_longname, theory_key, driver, migration,
-     entries) = _payload_of_wire(arg)
-    with _failure_logged(migration, theory_longname):
-        count = await interpret_file(
-            connection, file_path, theory_longname, theory_key, entries, driver,
-            dry_run=True, migration=migration)
-    assert isinstance(count, int)  # the dry-run branch returns the count
-    return count
+    set, plan §5.2), and the entities of other theories that this theory's
+    declarations would write.  The driver field arrives as "" and is never
+    read -- nothing runs on this path."""
+    payload = _payload_of_wire(arg)
+    with _failure_logged(payload["migration"], payload["theory_longname"]):
+        counts = await interpret_file(connection, **payload, dry_run=True)
+    assert not isinstance(counts, InterpretationResult)  # the dry-run branch returns them
+    return counts
 

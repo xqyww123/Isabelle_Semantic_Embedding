@@ -61,18 +61,22 @@ signature SEMANTIC_STORE = sig
      implementation.  Level 1 filters the ancestor cone of `roots` down to the theories
      still needing interpretation (one `Semantic_Store.is_interpreted` RPC per cone
      node); level 2 enumerates each one's entities and has Python count its seed set.
-     Returns (long names of the due theories, the entity count).  The count is the
-     sum of the cone's seed sets
+     Returns (long names of the due theories, the entity count, the count of texts for
+     other theories' entities).  The first count is the sum of the cone's seed sets
      (see dry_run_payload) against the store as it stands before the run; the live
      run can send more (CHANGED verdicts enrol dependents) or fewer (an ancestor
-     theory's UNCHANGED verdict walls off a dependent counted here); exact at zero
-     (SEMANTIC_CHANGE_GATE_PLAN.md §5.2).  Counts only: no
+     theory's UNCHANGED verdict walls off a dependent counted here, and a seed whose
+     text is declared goes to no interpretation session); exact at zero
+     (SEMANTIC_CHANGE_GATE_PLAN.md §5.2).  The second is the work a live run has with
+     the texts these theories declare, or no longer declare, for entities of other
+     theories; it asks no LLM (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7), so
+     with the first count 0 a caller runs it without asking.  Counts only: no
      LLM call, no cost written, and no theory marked interpreted -- the same theories
      stay due until a live run completes (write-back discipline 3).  The flags are
      `force` and `migrate`, as for interpret_with_parallel. *)
-  val dry_run : bool -> bool -> theory list -> string list * int
-  (* Level 2 alone, one theory, no level-1 due-filter -- exposed for sizing
-     measurements (archive/plans/INFRA_FILTER_REWORK_PLAN.md step 4). *)
+  val dry_run : bool -> bool -> theory list -> string list * int * int
+  (* Level 2 alone, one theory, no level-1 due-filter, the first count -- exposed for
+     sizing measurements (archive/plans/INFRA_FILTER_REWORK_PLAN.md step 4). *)
   val dry_run' : Context.generic -> int
 
   (* How the record we are about to write names its entity, of any kind
@@ -96,7 +100,12 @@ signature SEMANTIC_STORE = sig
      universal key, prompt hint, locale provenance, constituents,
      from_collection (the full name of the dynamic collection the name was
      invented from, NONE for a name adopted from the producer --
-     archive/plans/DYNAMIC_MEMBER_NAMING_PLAN.md §2.2), semantic digest, dependency edges.  `tie_break_degraded` says the source-order offsets behind
+     archive/plans/DYNAMIC_MEMBER_NAMING_PLAN.md §2.2), semantic digest, dependency
+     edges, declared interpretation (NONE unless the theory declares one).
+     `theory_finished` says that the theory value holds the whole theory, and
+     `declared_for_others` the texts it declares for entities of other theories
+     (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.2).
+     `tie_break_degraded` says the source-order offsets behind
      the theorem dedup are not real, so the surviving occurrence -- and hence its
      position -- may be the wrong one (§8.6).  The argument is the handle of the
      run's migration context, NONE when the migration switch is off; with a handle,
@@ -108,10 +117,11 @@ signature SEMANTIC_STORE = sig
     * Universal_Key.universal_key * string
     * (Universal_Key.universal_key option * Universal_Key.universal_key option * string) option
     * Universal_Key.constituent list * string option
-    * Word8Vector.vector option * Word8Vector.vector list
+    * Word8Vector.vector option * Word8Vector.vector list * string option
   type payload =
     {file_path: string, theory_longname: string, theory_key: Universal_Key.universal_key,
-     migration: int option, entries: wire_entry list,
+     migration: int option, entries: wire_entry list, theory_finished: bool,
+     declared_for_others: (Universal_Key.universal_key * string) list,
      position_report: Entity_Position.report, tie_break_degraded: bool}
   val enumerate_entries : int option -> Context.generic -> payload
 
@@ -150,9 +160,9 @@ signature SEMANTIC_STORE = sig
      (short or long).  Argument (context, names, force, dry_run, include_context);
      include_context adds the background theory of the caller's context to the
      roots;
-     dry_run = true runs `dry_run` above on those roots and returns its
-     (theory long names, entity count) report, dry_run = false interprets
-     (via interpret_with_parallel) and returns ([], ~1) -- a live run reports
+     dry_run = true runs `dry_run` above on those roots and returns its report
+     (theory long names, the two counts), dry_run = false interprets
+     (via interpret_with_parallel) and returns ([], ~1, ~1) -- a live run reports
      no numbers, dry run being the one workload metering. *)
   val make_interpret_theory_callback : Context_Callbacks.context_unpacker -> Remote_Procedure_Calling.callback'
 
@@ -468,20 +478,34 @@ val _ = Theory.setup (Context.theory_map (
 
 (* --- RPC protocol --- *)
 
+type wire_entry =
+  Universal_Key.entity * string * string * Entity_Position.entity_position option
+  * Universal_Key.universal_key * string
+  * (Universal_Key.universal_key option * Universal_Key.universal_key option * string) option
+  * Universal_Key.constituent list * string option
+  * Word8Vector.vector option * Word8Vector.vector list * string option
+
+(* The argument of interpret_file and interpret_file_dry_run. *)
+type interpret_file_arg =
+  {file_path: string, theory_longname: string, theory_key: Universal_Key.universal_key,
+   driver: string, migration: int option, entries: wire_entry list, theory_finished: bool,
+   declared_for_others: (Universal_Key.universal_key * string) list}
+
 local
   open MessagePackBinIO.Pack MessagePackBinIO.Unpack
 
   val pack_entry_kind = Universal_Key.pack_entity_kind
 
   val pack_arg =
-    fn {file_path, theory_longname, theory_key, driver, migration, entries} =>
-    packTuple6
+    fn {file_path, theory_longname, theory_key, driver, migration, entries, theory_finished,
+        declared_for_others} : interpret_file_arg =>
+    packTuple8
       (packString, packString, packBytes, packString,
        (* The handle of the run's migration context
           (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.1): NONE unless the switch
           is on and the theory is persistent. *)
        packOption packInt,
-       (* The last two fields are the incremental-invalidation payload
+       (* Fields 10 and 11 are the incremental-invalidation payload
           (CHECK_OUTDATE_PLAN.md §3.2, step 9): the entity's semantic digest
           (NONE for theorem-alike entities and wherever the digest step did not run:
           a persistent theory with the migration switch off) and its dependency
@@ -494,14 +518,21 @@ local
           from_collection: the full name of the dynamic collection the entry's
           name was invented from, nil for a name adopted from the producer
           (archive/plans/DYNAMIC_MEMBER_NAMING_PLAN.md §2.2). *)
-       packList (packTuple11 (pack_entry_kind, packString, packString,
+       (* Field 12, the last, is the interpretation the theory declares for the entity;
+          after the entries come whether the theory is finished and the texts it declares
+          for other theories' entities, by their universal keys
+          (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.2). *)
+       packList (packTuple12 (pack_entry_kind, packString, packString,
                               packOption (packTuple3 (packString, packInt, packInt)),
                               packBytes, packString,
                               packOption (packTuple3 (packOption packBytes, packOption packBytes, packString)),
                               packList (packPair (packString, packBytes)),
                               packOption packString,
-                              packOption packBytes, packList packBytes)))
-      (file_path, theory_longname, theory_key, driver, migration, entries)
+                              packOption packBytes, packList packBytes,
+                              packOption packString)),
+       packBool, packList (packPair (packBytes, packString)))
+      (file_path, theory_longname, theory_key, driver, migration, entries, theory_finished,
+       declared_for_others)
 
   fun unpackUsage src =
     let val ((i, cw, cr, o_, c), src') = unpackTuple5 (unpackInt, unpackInt, unpackInt, unpackInt, unpackReal) src
@@ -518,14 +549,7 @@ val check_theorem_name_in_file_cmd :
 }
 
 fun make_interpret_file_cmd callbacks :
-    ({file_path: string, theory_longname: string, theory_key: Universal_Key.universal_key,
-      driver: string, migration: int option,
-      entries: (Universal_Key.entity * string * string
-                * Entity_Position.entity_position option * Word8Vector.vector * string
-                * (Word8Vector.vector option * Word8Vector.vector option * string) option
-                * Universal_Key.constituent list * string option
-                * Word8Vector.vector option * Word8Vector.vector list) list},
-     semantics option list * string list * usage * usage)
+    (interpret_file_arg, semantics option list * string list * usage * usage)
     Remote_Procedure_Calling.command = {
   name = \<^unchecked_name>\<open>Semantic_Store.interpret_file\<close>,
   arg_schema = pack_arg,
@@ -538,22 +562,16 @@ fun make_interpret_file_cmd callbacks :
 
 (* Mode 4 / dry run: same payload as interpret_file (one wire format, one Python-side
    parser -- the dry scan sees exactly the entities a live run's scan sees), but
-   Python stops after the scan and returns the size of its seed set (see the
+   Python stops after the scan and returns the size of its seed set and the number of
+   texts for other theories' entities a live run would write or take away (see the
    signature comment of `dry_run`).  The driver field is unread on this path (no LLM
    runs) and is sent as "".  No callbacks: the dry path never invokes the
    interpretation agent's tools. *)
 val interpret_file_dry_run_cmd :
-    ({file_path: string, theory_longname: string, theory_key: Universal_Key.universal_key,
-      driver: string, migration: int option,
-      entries: (Universal_Key.entity * string * string
-                * Entity_Position.entity_position option * Word8Vector.vector * string
-                * (Word8Vector.vector option * Word8Vector.vector option * string) option
-                * Universal_Key.constituent list * string option
-                * Word8Vector.vector option * Word8Vector.vector list) list},
-     int) Remote_Procedure_Calling.command = {
+    (interpret_file_arg, int * int) Remote_Procedure_Calling.command = {
   name = \<^unchecked_name>\<open>Semantic_Store.interpret_file_dry_run\<close>,
   arg_schema = pack_arg,
-  ret_schema = unpackInt,
+  ret_schema = unpackPair (unpackInt, unpackInt),
   callback = [],
   timeout = NONE
 }
@@ -1572,19 +1590,12 @@ fun interpretation_rpc_error message =
     SOME human => error human
   | NONE => error (String.concat ["Semantic interpretation RPC failed: ", message]))
 
-(* --- The interpreter payload: the wire entry and one interpret_file call --- *)
+(* --- The interpreter payload: one interpret_file call --- *)
 
-type wire_entry =
-  Universal_Key.entity * string * string * Entity_Position.entity_position option
-  * Universal_Key.universal_key * string
-  * (Universal_Key.universal_key option * Universal_Key.universal_key option * string) option
-  * Universal_Key.constituent list * string option
-  * Word8Vector.vector option * Word8Vector.vector list
-
-(* One interpreter call (the interpret_file payload). *)
 type payload =
   {file_path: string, theory_longname: string, theory_key: Universal_Key.universal_key,
-   migration: int option, entries: wire_entry list,
+   migration: int option, entries: wire_entry list, theory_finished: bool,
+   declared_for_others: (Universal_Key.universal_key * string) list,
    position_report: Entity_Position.report, tie_break_degraded: bool}
 
 (* The enumerate half of interpret' (CHECK_OUTDATE_PLAN.md §8's two-piece split):
@@ -1923,10 +1934,11 @@ fun enumerate_entries (migration : int option) (context : Context.generic) : pay
        is read off the entry itself, so no positional alignment with any other
        list is assumed. *)
     val wip = not (Theory_Hash.is_persistent (Theory_Hash.hash_of thy))
+    val declared = Declared_Interpretation.declared thy
     val entries' =
       if not (wip orelse is_some migration) then
-        map (fn (k, nm, prop, epos, uk, hint, prov, consts, fc) =>
-               (k, nm, prop, epos, uk, hint, prov, consts, fc, NONE, [])) entries
+        map (fn (ent, nm, prop, epos, uk, hint, prov, consts, fc) =>
+               (ent, nm, prop, epos, uk, hint, prov, consts, fc, NONE, [], declared ent)) entries
       else
         let
           val env = Semantic_Digest.make_env thy
@@ -1944,16 +1956,21 @@ fun enumerate_entries (migration : int option) (context : Context.generic) : pay
             | SOME e => try (Universal_Key.key_of NONE context) e
           fun attach (ent, nm, prop, epos, uk, hint, prov, consts, fc) =
             case Semantic_Digest.semantics_of env ent of
-              NONE => (ent, nm, prop, epos, uk, hint, prov, consts, fc, NONE, [])
+              NONE => (ent, nm, prop, epos, uk, hint, prov, consts, fc, NONE, [], declared ent)
             | SOME (dopt, deps) =>
                 (ent, nm, prop, epos, uk, hint, prov, consts, fc,
                  Option.map (Word8Array.vector o Term_Digest.digest128_to_array) dopt,
-                 map_filter dep_uk deps)
+                 map_filter dep_uk deps, declared ent)
         in map attach entries end
   in
     {file_path = thy_file_path, theory_longname = thy_name,
      theory_key = Universal_Key.key_of_theory' thy,
      migration = if wip then NONE else migration, entries = entries',
+     (*get_theory refuses an unfinished theory*)
+     theory_finished = can (Context.get_theory {long = true} thy) thy_name,
+     declared_for_others =
+       map (apfst (Universal_Key.key_of NONE context))
+         (Declared_Interpretation.declared_for_others thy),
      position_report = position_report, tie_break_degraded = tie_break_degraded}
   end
 
@@ -1980,6 +1997,13 @@ fun interpret_file_callbacks (config_cb : Remote_Procedure_Calling.callback')
      make_links_callback (Context.proof_of context)]
   end
 
+fun interpret_file_arg (driver : string)
+      ({file_path, theory_longname, theory_key, migration, entries, theory_finished,
+        declared_for_others, ...} : payload) : interpret_file_arg =
+  {file_path = file_path, theory_longname = theory_longname, theory_key = theory_key,
+   driver = driver, migration = migration, entries = entries,
+   theory_finished = theory_finished, declared_for_others = declared_for_others}
+
 (* The send half of interpret': build the tool callbacks and hand the enumerated
    entries to Python for the live interpretation (cache filter, then LLM for the
    rest).  `driver` is the "<Driver>[.<model>]" string resolved ONCE at the entry
@@ -1988,59 +2012,46 @@ fun interpret_file_callbacks (config_cb : Remote_Procedure_Calling.callback')
    default.  `config_cb` is the Config.lookup callback made from that same resolution
    context, carried down for the same reason (interpret_file_callbacks). *)
 fun send_for_interpretation (driver : string) (config_cb : Remote_Procedure_Calling.callback')
-      (context : Context.generic)
-      ({file_path, theory_longname, theory_key, migration, entries, ...} : payload)
-      : usage * usage =
+      (context : Context.generic) (payload : payload) : usage * usage =
   let
     val cmd = make_interpret_file_cmd (interpret_file_callbacks config_cb context)
 
     (* 8. Call RPC command *)
-    val rpc_arg = {
-      file_path = file_path,
-      theory_longname = theory_longname,
-      theory_key = theory_key,
-      driver = driver,
-      migration = migration,
-      entries = entries
-    }
     val (_, _, current, cumulative) =
-      Remote_Procedure_Calling.call_command cmd rpc_arg
+      Remote_Procedure_Calling.call_command cmd (interpret_file_arg driver payload)
         handle Remote_Procedure_Calling.Remote_Calling_Failure {message, ...} =>
           interpretation_rpc_error message
-    val _ = writeln (String.concat [
-      "[Semantic_Embedding] ", theory_longname, ": ", fmt_usage current,
-      " (historical: ", fmt_usage cumulative, ")"])
+    val _ =
+      if null (#entries payload) then ()
+      else writeln (String.concat [
+        "[Semantic_Embedding] ", #theory_longname payload, ": ", fmt_usage current,
+        " (historical: ", fmt_usage cumulative, ")"])
   in
     (current, cumulative)
   end
 
+(* A theory without entries is sent too: it may declare texts for other theories'
+   entities, or have deleted the last of them, which only its status shows. *)
 fun interpret' (driver : string) (config_cb : Remote_Procedure_Calling.callback')
     (migration : int option) (thy : theory) : usage * usage =
   let val context = Context.Theory thy
-      val payload = enumerate_entries migration context
-  in
-    if null (#entries payload) then (zero_usage, zero_usage)
-    else send_for_interpretation driver config_cb context payload
-  end
+  in send_for_interpretation driver config_cb context (enumerate_entries migration context) end
 
 (* Per-theory dry run (level 2 of Semantic_Store.dry_run): same enumeration as a live
-   run, then the interpret_file_dry_run RPC -- Python returns the size of its seed
-   set and does nothing else.  A LOWER BOUND on the live run's work: this theory's
-   changed / uncached entities.  Their dependents are not counted -- whether a change
-   propagates is decided by the semantic change gate after re-interpretation, which a
-   dry run never runs.  Exact at zero.  No driver is involved: nothing runs. *)
-fun dry_run_payload
-      ({file_path, theory_longname, theory_key, migration, entries, ...} : payload) : int =
-  if null entries then 0
-  else
-    Remote_Procedure_Calling.call_command interpret_file_dry_run_cmd
-      {file_path = file_path, theory_longname = theory_longname,
-       theory_key = theory_key, driver = "", migration = migration, entries = entries}
-    handle Remote_Procedure_Calling.Remote_Calling_Failure {message, ...} =>
-      interpretation_rpc_error message
+   run, then the interpret_file_dry_run RPC -- Python returns two counts and does
+   nothing else.  The first is the size of its seed set, a LOWER BOUND on the live
+   run's work: this theory's changed / uncached entities.  Their dependents are not
+   counted -- whether a change propagates is decided by the semantic change gate after
+   re-interpretation, which a dry run never runs.  Exact at zero.  The second counts the
+   texts for other theories' entities (the signature comment of `dry_run`).  No driver
+   is involved: nothing runs. *)
+fun dry_run_payload (payload : payload) : int * int =
+  Remote_Procedure_Calling.call_command interpret_file_dry_run_cmd (interpret_file_arg "" payload)
+  handle Remote_Procedure_Calling.Remote_Calling_Failure {message, ...} =>
+    interpretation_rpc_error message
 
 fun dry_run' (context : Context.generic) : int =
-  dry_run_payload (enumerate_entries NONE context)
+  #1 (dry_run_payload (enumerate_entries NONE context))
 
 (* Theories that are never interpreted: `base_theories`, the kernel and code-generator
    base every HOL theory sits on. They are still TRAVERSED THROUGH -- see collect_cone.
@@ -2241,8 +2252,7 @@ fun backfill_theory (thy : theory) : backfill_report =
     (fn () =>
       {theories = 0, skipped = 1, refused = 0, hit_shortfall = 0, enumerated = 0,
        hit = 0, missing = 0, no_position = 0, unreadable = 0, line_mismatch = 0})
-    (fn {file_path = _, theory_longname, theory_key = _, migration = _, entries,
-         position_report, tie_break_degraded} =>
+    (fn {theory_longname, entries, position_report, tie_break_degraded, ...} : payload =>
     let
       val {no_file, unreadable, line_mismatch} = position_report
       fun report (theories, refused, hit_shortfall, hit, missing) : backfill_report =
@@ -2266,7 +2276,7 @@ fun backfill_theory (thy : theory) : backfill_report =
           val (hit, missing) =
             Remote_Procedure_Calling.call_command backfill_positions_cmd
               {theory_longname = theory_longname,
-               entries = map (fn (_, _, _, epos, uk, _, _, _, _, _, _) => (uk, epos)) entries}
+               entries = map (fn entry => (#5 entry, #4 entry)) entries}
           (* §8.5's sharp form: a theory the store calls `finished` should have a
              record for essentially every entity it enumerates.  Zero hits means the
              recomputed keys are not the collected keys -- a different Isabelle, or a
@@ -2407,7 +2417,7 @@ fun plan_interpretation (force : bool) (cone : theory list) : theory list =
    pass-1 outcomes its ancestors recorded in the migration context
    (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.6), and the dry-run RPC is
    synchronous -- so this must stay an ancestors-first schedule. *)
-fun dry_run (force : bool) (migrate : bool) (roots : theory list) : string list * int =
+fun dry_run (force : bool) (migrate : bool) (roots : theory list) : string list * int * int =
   let
     val cone = collect_cone roots
     val work = plan_interpretation force cone
@@ -2435,7 +2445,8 @@ fun dry_run (force : bool) (migrate : bool) (roots : theory list) : string list 
           in counts end)
       else count NONE
   in
-    (map Context.theory_long_name work, fold (curry op +) counts 0)
+    (map Context.theory_long_name work, fold (curry op + o #1) counts 0,
+     fold (curry op + o #2) counts 0)
   end
 
 (* --- the interpretation lock (SEMANTIC_CHANGE_GATE_PLAN.md §8) --- *)
@@ -2514,13 +2525,14 @@ fun interpret_with_parallel' (cfg_context : Context.generic) (force : bool)
        it pops Isabelle's own blocking "Tracing paused" dialog (isabelle_process.ML:29-54 in
        update_tracing), which a large cone would hit.  writeln has no such cap. *)
     fun vtr msg = writeln msg
+    val theories = Int.toString n_units ^ (if n_units = 1 then " theory" else " theories")
     (* Opening block: says what the run is FOR, in words.  Emitted once, before any
        parallel work, so it is the one multi-line message that cannot be interleaved. *)
     val _ = if n_units = 0 then () else
       vtr (String.concat [
-        "[Semantic_Embedding] Interpreting ", Int.toString n_units, " theories: their ",
-        "constants, theorems, types and locales will be translated into English\n",
-        "interpretations and stored in the semantic database.\n",
+        "[Semantic_Embedding] Interpreting ", theories, ": each constant, theorem, type and ",
+        "locale that has no up-to-date English interpretation gets one, which is stored in the ",
+        "semantic database.\n",
         "Interrupting is safe -- interpretations are saved as they arrive, and re-running resumes."])
     (* Once per run, before any theory starts, and only when something will run: a run
        that has nothing to interpret has no prefilter to configure. *)
@@ -2533,7 +2545,7 @@ fun interpret_with_parallel' (cfg_context : Context.generic) (force : bool)
     val _ = Option.app (end_migration conn) migration
 
     val _ = vtr (String.concat [
-        "[Semantic_Embedding] Done: ", Int.toString n_units, " theories. This run cost ",
+        "[Semantic_Embedding] Done: ", theories, ". This run cost ",
         fmt_usage total, "; everything spent on these theories so far: ",
         fmt_usage hist, "."])
   in
@@ -2571,9 +2583,9 @@ fun make_interpret_theory_callback (ctxt_unpack : Context_Callbacks.context_unpa
        MessagePackBinIO.Unpack.unpackList MessagePackBinIO.Unpack.unpackString,
        MessagePackBinIO.Unpack.unpackBool, MessagePackBinIO.Unpack.unpackBool,
        MessagePackBinIO.Unpack.unpackBool),
-    ret_schema = MessagePackBinIO.Pack.packPair
+    ret_schema = MessagePackBinIO.Pack.packTuple3
       (MessagePackBinIO.Pack.packList MessagePackBinIO.Pack.packString,
-       MessagePackBinIO.Pack.packInt),
+       MessagePackBinIO.Pack.packInt, MessagePackBinIO.Pack.packInt),
     function = fn (context, names, force, dry, include_context) =>
       let
         val ctxt = Context.proof_of context
@@ -2594,7 +2606,7 @@ fun make_interpret_theory_callback (ctxt_unpack : Context_Callbacks.context_unpa
           (* `context` for the config read whatever the roots are: only the
              caller's context carries its interpretation_driver declaration. *)
           (* A live run reports no numbers -- the dry run is the one workload
-             metering.  ~1 says "not counted", distinct from a genuine ([], 0)
+             metering.  ~1 says "not counted", distinct from a genuine ([], 0, 0)
              nothing-to-do dry-run report.  Lock busy: the caller (aoa's startup
              check, _auto_embed) goes on with what is stored (D8). *)
           ((case interpret_with_parallel context force false roots of
@@ -2603,7 +2615,7 @@ fun make_interpret_theory_callback (ctxt_unpack : Context_Callbacks.context_unpa
                 "[Semantic_Embedding] Another semantic interpretation run is in progress \
                 \on this database; skipping the automatic update. The proof continues \
                 \with the interpretations already stored.");
-           ([], ~1))
+           ([], ~1, ~1))
       end,
     timeout = NONE
   }

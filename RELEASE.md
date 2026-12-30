@@ -56,7 +56,11 @@ step 1), and step 4 deletes it.
    ```
 
    It writes one payload per package, `export/isabelle-semantic-data` and `export/isabelle-semantic-data-vec-afp`. If it
-   refuses, its message says what is wrong with the snapshot: stop and tell the owner.
+   refuses, its message says what is wrong with the snapshot: stop and tell the owner. If it prints `left out <n> theorems
+   declared outside the distribution and the AFP: …`, tell the owner all the names and go on: the line cannot tell which
+   of these theorems the distribution or the AFP states as well, and such a one is then missing from the package. If it
+   prints `<n> interpretations were declared in …` (or `1 interpretation was declared in theory …`), tell the owner every
+   theory it names and go on: the package ships the texts that these theories declared.
 5. Build both packages with rattler-build 0.69.1, with `--recipe` the path of
    `conda/isabelle-semantic-data/recipe.yaml` in a checkout of this repository at the head of its default branch,
    `SEMANTIC_DATA_EXPORT` set to the absolute path of step 4's `export` directory and `SEMANTIC_DATA_VERSION` set to the

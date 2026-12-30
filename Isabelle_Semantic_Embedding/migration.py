@@ -262,6 +262,23 @@ class MigrationContext:
         old = self.inverse.get(key[:16])
         return None if old is None else old + key[16:]
 
+    def declared_keys(self, theory_key: bytes) -> set[bytes]:
+        """The keys that the predecessor of a theory not marked interpreted yet lists as
+        declared (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §6), each also under the
+        current hash of its own theory: the copies hold the declared texts too."""
+        old = self.inverse.get(theory_key)
+        if old is None or Semantic_DB.is_thy_interpreted(theory_key):
+            return set()
+        keys = Semantic_DB.declared_keys(old)
+        current = dict(self.theories)
+        for key in list(keys):
+            raw = theory_hash_registry._get_raw(key[:16])
+            if raw is not None:
+                h = current.get(theory_hash_registry.decode_entry(raw)[0])
+                if h is not None:
+                    keys.add(h + key[16:])
+        return keys
+
     def generation_kept(self, h: bytes) -> bool:
         """§3.6 clause 3: the generation `h` was not pruned -- `h` names a base
         theory in the registry, or its theory-status record exists.  Memoised."""
@@ -333,11 +350,14 @@ class MigrationContext:
                 theory_constituents=e.theory_constituents,
                 position=e.position, from_collection=e.from_collection,
                 semantic_digest=p.semantic_digest if kind in TRACKED_KINDS else None,
-                baseline_interpretation=(p.baseline_interpretation or p.interpretation
+                # The baseline is the text of the entity's own theory, not one that
+                # another theory's declaration shows in its place.
+                baseline_interpretation=(p.baseline_interpretation or p.own.interpretation
                                          if kind in TRACKED_KINDS else None),
                 deps=list(e.deps or []) if gated else None,
                 version=(p.version or epsilon) if gated else None,
-                migrated_from=k_old)
+                migrated_from=k_old, declaring_theory=p.declaring_theory,
+                replaced_interpretation=p.replaced_interpretation)
             reasons[uk] = Reason.UNCHANGED
 
         # Pass 2: the dependency check, then interpreted_at.

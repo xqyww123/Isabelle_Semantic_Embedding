@@ -173,7 +173,7 @@ _WRITE_BATCH: int = 10_000
 # `unpack_fields`' padding destroys exactly the tuple-length signal
 # migrate_entity_positions._scan and the reached/not-reached audits exist to
 # read -- those keep reading len(msgpack.unpackb(raw)) raw.
-RECORD_FIELD_COUNT = 18   # keep equal to _encode's field count below
+RECORD_FIELD_COUNT = 20   # keep equal to _encode's field count below
 F_KIND, F_NAME, F_INTERPRETATION, F_POSITION, F_FROM_COLLECTION = 0, 1, 3, 12, 13
 F_DECLARED = 17
 
@@ -412,6 +412,15 @@ class _Semantic_DB:
         # agent wrote, for every other kind, and on every record written before this
         # field existed.  No index lists a declared record.
         declared: 'bool | None' = None
+        # --- declared interpretations (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §6) ---
+        # The long name of the theory whose run wrote `interpretation` from a
+        # declaration in its text; None when the LLM wrote it.
+        declaring_theory: 'str | None' = None
+        # The interpretation and declaring theory this record held before another
+        # theory's declaration was shown in their place (that plan's §5.7); None when
+        # none is.  The run of the entity's own theory reads and writes this pair in
+        # the place of the shown one (`own`).  Kept on the build store only.
+        replaced_interpretation: 'tuple[str | None, str | None] | None' = None
         # A display record's entities block (ai-artifacts/LINK_LAYER_PLAN.md §2, D50):
         # document_text_of appends it and no renderer prints it -- the mirror image
         # of `experience`.  None on every stored record: a display record is built
@@ -424,6 +433,16 @@ class _Semantic_DB:
             if self.expr:
                 pp += f": {trunc_expr(self.expr)}"
             return pp
+
+        @property
+        def own(self) -> '_Semantic_DB.Record':
+            """The record as the run of the entity's own theory reads it: with the
+            replaced text and its declaring theory in the place of the shown ones."""
+            if self.replaced_interpretation is None:
+                return self
+            text, declaring_theory = self.replaced_interpretation
+            return self._replace(interpretation=text, declaring_theory=declaring_theory,
+                                 replaced_interpretation=None)
 
     def _ensure_env(self) -> lmdb.Environment:
         if self._env is None:
@@ -509,11 +528,11 @@ class _Semantic_DB:
 
     @staticmethod
     def _decode(raw: bytes) -> 'Record':
-        """Decode a stored record.  Records with fewer than 18 fields read with the
+        """Decode a stored record.  Records with fewer than 20 fields read with the
         missing trailing fields (locale_provenance, theory_constituents, experience,
         goal_patterns, semantic_digest, deps, version, interpreted_at, position,
         from_collection, baseline_interpretation, migrated_from,
-        experience_category, declared) = None.
+        experience_category, declared, declaring_theory, replaced_interpretation) = None.
 
         The codec is positional tail-append (8 -> 12 with the incremental
         invalidation fields, CHECK_OUTDATE_PLAN.md §3.1; 12 -> 13 with the entity
@@ -523,12 +542,14 @@ class _Semantic_DB:
         15 -> 16 with migrated_from, ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §8;
         16 -> 17 with experience_category,
         ai-artifacts/FORMALIZATION_EXPERIENCE_PLAN.md §3.1; 17 -> 18 with declared,
-        ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2).
+        ai-artifacts/DECLARED_EXPERIENCE_PLAN.md §4.2; 18 -> 20 with declaring_theory
+        and replaced_interpretation, ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §6).
         NB code from before the 12-field
         codec truncates at [:8] and would DROP the four incremental fields on its
-        next write of the record, and code from before the 13- to 18-field
+        next write of the record, and code from before the 13- to 20-field
         codecs drops `position` / `from_collection` / `baseline_interpretation` /
-        `migrated_from` / `experience_category` / `declared` the same way -- do not
+        `migrated_from` / `experience_category` / `declared` / `declaring_theory` /
+        `replaced_interpretation` the same way -- do not
         run an older build against a store that has them.  (A build from before the
         17-field codec also reads a formalization experience as a proof one, and one
         from before the 18-field codec reads a declared experience as one an agent
@@ -543,7 +564,7 @@ class _Semantic_DB:
         (kind, name, expr, sem, prov_raw, consts_raw, experience, pats_raw,
          digest_raw, deps_raw, version, interpreted_at, position_raw,
          from_coll_raw, baseline_raw, migrated_raw, category_raw,
-         declared) = vals[:RECORD_FIELD_COUNT]
+         declared, declaring_raw, replaced_raw) = vals[:RECORD_FIELD_COUNT]
         d = _Semantic_DB._dec
         pats = [d(p) for p in pats_raw] if pats_raw is not None else None
         if pats is None and kind == int(EntityKind.EXPERIENCE) and expr is not None:
@@ -588,7 +609,9 @@ class _Semantic_DB:
                                    d(baseline_raw) if baseline_raw is not None else None,
                                    bytes(migrated_raw) if migrated_raw is not None else None,
                                    d(category_raw) if category_raw is not None else None,
-                                   declared)
+                                   declared, d(declaring_raw),
+                                   (d(replaced_raw[0]), d(replaced_raw[1]))
+                                   if replaced_raw is not None else None)
 
     @staticmethod
     def _encode(record: 'Record') -> bytes:
@@ -617,7 +640,9 @@ class _Semantic_DB:
                               record.baseline_interpretation,
                               record.migrated_from,
                               record.experience_category,
-                              record.declared))  # type: ignore[return-value]
+                              record.declared,
+                              record.declaring_theory,
+                              record.replaced_interpretation))  # type: ignore[return-value]
 
     # --- the global version counter (CHECK_OUTDATE_PLAN.md §3.3) ---
     # One single-byte key, NOT a Record.  Length keeps it apart from everything
@@ -864,7 +889,7 @@ class _Semantic_DB:
 
         Writers that do NOT come through here must invalidate explicitly; the
         enumerated set is `delete`, `update_expr`, `declare_interpretation`,
-        `Gate_Writer.put_interpretation`, `create_records`, `repair_xor_prefixes`,
+        `declare_for_others`, `Gate_Writer.put_interpretation`, `create_records`, `repair_xor_prefixes`,
         `clean_wip` and isabelle_semantics._execute_removal.  The record is encoded before
         anything is written, so a record _encode refuses changes nothing."""
         raw = self._encode(record)
@@ -939,9 +964,9 @@ class _Semantic_DB:
         meaning of this generation's own (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md
         §3.8).  Returns whether it wrote.
 
-        METHOD keys only: a declaration is the one source of a method's
-        interpretation (the pipeline never indexes the methods of Main), which
-        holds for no other kind."""
+        METHOD keys only: every other kind takes a declared text in the
+        interpretation run (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §2), which
+        does not index the methods of Main."""
         entity = destruct_key(key)
         if entity.kind != EntityKind.METHOD:
             raise ValueError(
@@ -1138,6 +1163,11 @@ class _Semantic_DB:
             """A new version, minted in THIS transaction (§6.3)."""
             return self._db.counter_next(self._txn)
 
+        def stored(self, key: universal_key) -> 'Record | None':
+            """`key`'s record as it is stored now, seen from this transaction."""
+            raw = self._db._raw_for_update(self._txn, key)
+            return None if raw is None else self._db._decode(raw)
+
         def put_interpretation(self, key: universal_key, *, kind: EntityKind, name: str,
                                expr: 'str | None', interpretation: str,
                                locale_provenance: 'Provenance | None',
@@ -1147,22 +1177,33 @@ class _Semantic_DB:
                                semantic_digest: 'bytes | None', deps: 'list[bytes] | None',
                                version: 'int | None', interpreted_at: 'int | None',
                                baseline_interpretation: 'str | None',
-                               migrated_from: 'bytes | None') -> '_Semantic_DB.Record':
+                               migrated_from: 'bytes | None',
+                               declaring_theory: 'str | None') -> '_Semantic_DB.Record':
             """The one write of an interpreted entity (plan §5.4 step 5): the
             text, the other wire fields and the gate fields together, with
-            `migrated_from` (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.8).  The
-            text changes, so the vectors are invalidated FIRST (ordering rule
-            1, see __setitem__).  Creates the record when absent and resurrects
-            a tombstoned key.  Returns the record as written."""
-            invalidate_vectors([key])
-            return self._db._put_fields(self._txn, key, dict(
-                kind=kind, name=name, expr=expr, interpretation=interpretation,
+            `migrated_from` (ai-artifacts/CROSS_VERSION_MIGRATION_PLAN.md §3.8) and
+            `declaring_theory`, the theory whose declaration the text is.  Where
+            another theory's declaration is shown, text and declaring theory go into
+            the replaced pair (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7).
+            Where the embedded document changes, the vectors are invalidated
+            before this transaction commits (ordering rule 1, see __setitem__).
+            Creates the record when absent and resurrects a tombstoned key.
+            Returns the record as written."""
+            stored = self.stored(key)
+            texts = (dict(interpretation=interpretation, declaring_theory=declaring_theory)
+                     if stored is None or stored.replaced_interpretation is None
+                     else dict(replaced_interpretation=(interpretation, declaring_theory)))
+            written = self._db._put_fields(self._txn, key, dict(
+                kind=kind, name=name, expr=expr, **texts,
                 locale_provenance=locale_provenance,
                 theory_constituents=theory_constituents, position=position,
                 from_collection=from_collection, semantic_digest=semantic_digest,
                 deps=deps, version=version, interpreted_at=interpreted_at,
                 baseline_interpretation=baseline_interpretation,
                 migrated_from=migrated_from), create=True)
+            if stored is None or document_text_of(stored) != document_text_of(written):
+                invalidate_vectors([key])
+            return written
 
         def update_gate_fields(self, key: universal_key, *,
                                semantic_digest: 'bytes | None', deps: 'list[bytes] | None',
@@ -1187,6 +1228,80 @@ class _Semantic_DB:
         and must not open a second write transaction on this environment."""
         with self._ensure_env().begin(write=True) as txn:
             yield self.Gate_Writer(self, txn)
+
+    def declared_keys(self, theory_key: universal_key) -> 'set[universal_key]':
+        """The keys of other theories' entities whose record shows a text this theory
+        declared, as its status lists them
+        (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §6)."""
+        raw = self._get_raw(theory_key)
+        return set(unpack_thy_status(raw).get(b"declared_keys", ())) if raw else set()
+
+    class Texts_For_Others(NamedTuple):
+        """What `declare_for_others` changes: the records, one per entity, that take
+        the theory's text and that lose it, and the number of entities it writes."""
+        given: 'list[_Semantic_DB.Record]'
+        withdrawn: 'list[_Semantic_DB.Record]'
+        count: int
+
+    def declare_for_others(self, theory: str, theory_key: universal_key,
+                           texts: 'dict[universal_key, str]',
+                           inherited: 'set[universal_key]', *,
+                           theory_finished: bool, dry_run: bool) -> Texts_For_Others:
+        """Show the texts `theory` declares for entities of other theories, and put
+        back what they replaced where a declaration is gone
+        (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7), in ONE transaction; a dry
+        run only reads.  `texts` lists every such declaration; the keys in the theory's
+        status and in `inherited` (its predecessor's, under the migration switch) tell
+        which entities it declared before.  A declaration counts as gone only when the
+        whole theory was read (`theory_finished`).  An entity is a key without its theory
+        hash, which changes while the entity stays the same."""
+        listed = {key[16:] for key in texts}
+        given: 'dict[bytes, _Semantic_DB.Record]' = {}
+        withdrawn: 'dict[bytes, _Semantic_DB.Record]' = {}
+        writes: 'dict[universal_key, dict]' = {}
+        invalid: 'list[universal_key]' = []
+        keys: 'set[universal_key]' = set()       # the status list afterwards
+        with self._ensure_env().begin(write=not dry_run) as txn:
+            raw = self._raw_for_update(txn, theory_key)
+            old = set(unpack_thy_status(raw).get(b"declared_keys", ())) if raw else set()
+            for key in texts.keys() | old | inherited:
+                raw = self._raw_for_update(txn, key)
+                if raw is None:
+                    continue
+                rec = self._decode(raw)
+                shown = (rec.interpretation, rec.declaring_theory)
+                if key in texts:
+                    keys.add(key)
+                    new = (texts[key], theory)
+                    if shown == new:
+                        continue
+                    given[key[16:]] = rec
+                    replaced = rec.replaced_interpretation or shown
+                elif rec.declaring_theory != theory:
+                    continue
+                elif key[16:] in listed or not theory_finished:
+                    keys.add(key)
+                    continue
+                elif rec.replaced_interpretation is not None:
+                    withdrawn[key[16:]] = rec
+                    new, replaced = rec.replaced_interpretation, None
+                else:
+                    continue
+                writes[key] = dict(interpretation=new[0], declaring_theory=new[1],
+                                   replaced_interpretation=replaced)
+                if new[0] != shown[0]:
+                    invalid.append(key)
+            if not dry_run:
+                invalidate_vectors(invalid)
+                for key, fields in writes.items():
+                    self._put_fields(txn, key, fields)
+                if keys != old:
+                    status = self._status_for_update(txn, theory_key)
+                    status[b"declared_keys"] = sorted(keys)
+                    txn.put(theory_key, msgpack.packb(status))  # type: ignore
+        return self.Texts_For_Others(
+            list(given.values()), list(withdrawn.values()),
+            len({key[16:] for key in writes.keys() | (keys - old)}))
 
     def backfill_field(
             self,
@@ -1987,8 +2102,11 @@ async def update_interpretations(connection: Connection,
     per-context option) -- off means silent return; so does, for an asking
     caller, the host-wide "don't ask again" flag (the whole check is skipped,
     dry run included).  2/3. one dry run over theory_names ∪ (the connection's
-    current context when include_context) yields the workload count n.  4. n =
-    0: nothing to do.  5. n below the threshold: interpret silently.  6.
+    current context when include_context) yields the workload count n, and the
+    number of entities whose text another theory declares and a live run would
+    write (ai-artifacts/DECLARED_INTERPRETATION_PLAN.md §5.7).  4. both 0:
+    nothing to do; n alone 0: the live run, without a line of its own, since it
+    asks no LLM.  5. n below the threshold: interpret silently.  6.
     otherwise ask (three options; "don't ask again" sets the flag above) when
     ask_user, else warn with n and the explicit command -- and do nothing.
     Every answered button press is acknowledged with a writeln."""
@@ -1999,17 +2117,18 @@ async def update_interpretations(connection: Connection,
     if ask_user and _dont_ask_this_session:
         return          # the user declined for the session: no question, no scan
     names = theory_names or []
-    thy_names, n = await connection.callback(
+    thy_names, n, n_others = await connection.callback(
         "Semantic_Store.interpret_theories",
         (ctxt, names, False, True, include_context))
-    if n == 0:
+    if n == 0 and n_others == 0:
         return
     if n < _UPDATE_ASK_THRESHOLD:
-        await connection.tracing(
-            f"[Semantic_Embedding] interpreting about {n} new or outdated "
-            f"{'entity' if n == 1 else 'entities'} in {len(thy_names)} "
-            f"{'theory' if len(thy_names) == 1 else 'theories'}, and "
-            f"{'its' if n == 1 else 'their'} dependents where a meaning changed")
+        if n:
+            await connection.tracing(
+                f"[Semantic_Embedding] interpreting about {n} new or outdated "
+                f"{'entity' if n == 1 else 'entities'} in {len(thy_names)} "
+                f"{'theory' if len(thy_names) == 1 else 'theories'}, and "
+                f"{'its' if n == 1 else 'their'} dependents where a meaning changed")
         await connection.callback("Semantic_Store.interpret_theories",
                                   (ctxt, names, False, False, include_context))
         return
@@ -2029,7 +2148,7 @@ async def update_interpretations(connection: Connection,
             f"re-generated here.\n"
             f"\n"
             f"The run interprets these and, where a meaning changed, their dependents.\n"
-            f"This calls the LLM: it may take a long time and cost money. Proceed?",
+            f"This may call the LLM, which can take a long time and cost money. Proceed?",
             ["Yes", "No", _DONT_ASK_OPTION])
         if answer is not None:
             if answer == _DONT_ASK_OPTION:

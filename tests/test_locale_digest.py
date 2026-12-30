@@ -47,11 +47,11 @@ def _seeds(entry_deps: 'list[bytes]') -> int:
         semantic_digest=DIGEST, deps=[PARENT], version=1, interpreted_at=1))})
     entry = SI.Entry(int(EntityKind.LOCALE), "Tst.child", "locale child", None, CHILD,
                      semantic_digest=DIGEST, deps=entry_deps)
-    n = asyncio.run(SI.interpret_file(
+    counts = asyncio.run(SI.interpret_file(
         _HostConnection(), "/tmp/Tst.thy", "Draft.Tst", WIP, [entry],  # type: ignore[arg-type]
         dry_run=True))
-    assert isinstance(n, int)
-    return n
+    assert isinstance(counts, tuple)
+    return counts[0]
 
 
 def test_a_locale_that_lost_its_import_is_a_seed_though_its_digest_is_equal():
