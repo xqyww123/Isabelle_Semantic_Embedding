@@ -1398,17 +1398,7 @@ fun same_context (Context.Theory a, Context.Theory b) = Context.eq_thy (a, b)
    Processes any uncached facts at creation time so callbacks see 0 uncached. *)
 fun make_entity_callbacks (init_context: Context.generic) (keep_method: string -> bool)
     (ctxt_unpack: Context_Callbacks.context_unpacker) =
-  let (* Populate coercion-transparent matching ignore set (idempotent). *)
-      val _ = List.app (fn n => Strhashtab.update Context_Callbacks.coercion_ignores (n, ())) [
-        \<^const_name>\<open>Nat.semiring_1_class.of_nat\<close>,
-        \<^const_name>\<open>Int.ring_1_class.of_int\<close>,
-        \<^unchecked_name>\<open>Rat.field_char_0_class.of_rat\<close>,
-        \<^unchecked_name>\<open>Real_Vector_Spaces.of_real\<close>,
-        \<^const_name>\<open>Rings.zero_neq_one_class.of_bool\<close>,
-        \<^unchecked_name>\<open>Extended_Nat.enat\<close>,
-        \<^unchecked_name>\<open>Extended_Real.ereal.ereal\<close>,
-        \<^unchecked_name>\<open>Extended_Nonnegative_Real.ennreal\<close>]
-      val build_filters = Infra_Filter.gen_infra_filters init_context
+  let val build_filters = Infra_Filter.gen_infra_filters init_context
       val {is_infra_thm, is_infra_induct_thm, is_infra_dynamic_fact,
            is_declared_infra_thm, ...} = build_filters
       (* The filter of a query context: the build-time one for the build-time context
